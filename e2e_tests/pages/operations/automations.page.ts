@@ -10,6 +10,7 @@ export default class OperationsAutomationsPage extends BasePage {
       this.builders.installPanel(replicaSetName).getByRole('button', { exact: true, name: 'Abort' }),
     expandedScanCell: (text: string) =>
       this.elements.expandedScan.getByRole('cell', { exact: true, name: text }),
+    expandedScanText: (text: RegExp) => this.elements.expandedScan.getByText(text),
     failedStep: (replicaSetName: string, step: string, error: string) =>
       this.builders
         .installStep(replicaSetName, step, 'Failed')
@@ -26,6 +27,8 @@ export default class OperationsAutomationsPage extends BasePage {
         .filter({ has: this.page.getByRole('heading', { exact: true, level: 3, name: replicaSetName }) }),
     installProgress: (replicaSetName: string, step: string) =>
       this.builders.installPanel(replicaSetName).getByRole('status').filter({ hasText: step }),
+    installReason: (replicaSetName: string, status: 'Failed' | 'Rolled back') =>
+      this.builders.installStatus(replicaSetName, status).getByText(status, { exact: true }),
     installStatus: (replicaSetName: string, status: 'Failed' | 'Rolled back' | 'Running' | 'Succeeded') =>
       this.page
         .getByRole('row')
@@ -80,9 +83,16 @@ export default class OperationsAutomationsPage extends BasePage {
       hasNot: this.page.getByRole('table'),
     }),
     title: this.page.getByRole('heading', { exact: true, level: 1, name: 'Automations' }),
+    tooltip: this.page.getByRole('tooltip'),
   };
   inputs = {};
   messages = {};
+
+  expandedScanGroupSize = async () => {
+    const span = this.builders.expandedScanText(/^\d+ scans over /);
+
+    return (await span.count()) === 0 ? 1 : Number.parseInt((await span.textContent()) ?? '', 10);
+  };
 
   startScan = async (button: Locator) => {
     const [response] = await Promise.all([

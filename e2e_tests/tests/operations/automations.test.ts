@@ -116,3 +116,34 @@ pmmTest(
     );
   },
 );
+
+pmmTest(
+  'PMM-TXXXX - Verify a scan that joins an open group in the scan history leaves the group open @operations',
+  async ({ operationsApi, operationsAutomationsPage, operationsEnv, page }) => {
+    const [member] = operationsEnv.clusters.flatMap((cluster) => cluster.members);
+    const firstScanId = await operationsApi.triggerScan([String(member.pmm_node_id)]);
+
+    await operationsApi.waitForScan(firstScanId);
+
+    await pmmTest.step('Open the scan of one node in the history', async () => {
+      await page.goto(`${operationsAutomationsPage.url}?tab=scans&expand=${firstScanId}`);
+      await expect(
+        operationsAutomationsPage.builders.scannedNodeAnswered(member.node_name, 'yes'),
+      ).toBeVisible();
+    });
+
+    await pmmTest.step('Verify a second scan of that node joins the group and leaves it open', async () => {
+      const groupSize = await operationsAutomationsPage.expandedScanGroupSize();
+
+      await operationsApi.waitForScan(await operationsApi.triggerScan([String(member.pmm_node_id)]));
+      await expect(
+        operationsAutomationsPage.builders.expandedScanText(new RegExp(`^${groupSize + 1} scans over `)),
+      ).toBeVisible({
+        timeout: Timeouts.TWO_MINUTES,
+      });
+      await expect(
+        operationsAutomationsPage.builders.scannedNodeAnswered(member.node_name, 'yes'),
+      ).toBeVisible();
+    });
+  },
+);

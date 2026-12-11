@@ -44,6 +44,8 @@ for (const [fault, expected] of Object.entries(operationsInstallFaults)) {
         await expect(
           operationsAutomationsPage.builders.failedStep(replicaSetName, expected.failsAt, expected.error),
         ).toBeVisible();
+        await operationsAutomationsPage.builders.installReason(replicaSetName, 'Rolled back').hover();
+        await expect(operationsAutomationsPage.elements.tooltip).toContainText(expected.error);
       });
 
       await pmmTest.step('Verify the node is free to install on again', async () => {

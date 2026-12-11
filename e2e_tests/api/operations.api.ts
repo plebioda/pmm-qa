@@ -119,18 +119,7 @@ export default class OperationsApi {
   };
 
   rescanHosts = async (nodeIds: string[]) => {
-    let scanId = '';
-
-    await expect(async () => {
-      const response = await this.request.post(`${apiEndpoints.operations.scans}:trigger`, {
-        data: { node_ids: nodeIds },
-      });
-
-      expect(response.status(), `a scan already holds a node: ${await response.text()}`).toEqual(200);
-      scanId = ((await response.json()) as { run_id: string }).run_id;
-    }).toPass({ intervals: [Timeouts.FIFTEEN_SECONDS], timeout: Timeouts.TEN_MINUTES });
-
-    await this.waitForScan(scanId);
+    await this.waitForScan(await this.triggerScan(nodeIds));
 
     return await Promise.all(nodeIds.map(async (nodeId) => await this.getHost(nodeId)));
   };
@@ -154,6 +143,21 @@ export default class OperationsApi {
 
   runningInstalls = async (replicaSetPrefix: string) =>
     (await this.installs(replicaSetPrefix)).filter((run) => run.status === 'running');
+
+  triggerScan = async (nodeIds: string[]) => {
+    let scanId = '';
+
+    await expect(async () => {
+      const response = await this.request.post(`${apiEndpoints.operations.scans}:trigger`, {
+        data: { node_ids: nodeIds },
+      });
+
+      expect(response.status(), `a scan already holds a node: ${await response.text()}`).toEqual(200);
+      scanId = ((await response.json()) as { run_id: string }).run_id;
+    }).toPass({ intervals: [Timeouts.FIFTEEN_SECONDS], timeout: Timeouts.TEN_MINUTES });
+
+    return scanId;
+  };
 
   unconfirmedInstalls = async (replicaSetPrefix: string) =>
     (await this.installs(replicaSetPrefix)).filter((run) =>
