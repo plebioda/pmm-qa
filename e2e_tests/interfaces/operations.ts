@@ -52,6 +52,7 @@ export interface OperationsFaultNode extends OperationsNode {
 
 export interface OperationsFaultExpectation {
   automation: 'Needs attention' | 'Not a target' | 'Ready';
+  notReady?: RegExp;
   scanError?: string;
   scanFails?: 'node' | 'service';
   serviceStatus?: 'Down' | 'Up';

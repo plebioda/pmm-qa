@@ -63,7 +63,7 @@ pmmTest(
 );
 
 pmmTest(
-  'PMM-TXXXX - Verify Fleet Services lists every replica set member up with its member state @operations',
+  'PMM-TXXXX - Verify Fleet Services lists every replica set member up with its member state, and replication lag only on a secondary @operations',
   async ({ operationsEnv, operationsFleetPage, page }) => {
     const members = replicaSetMembers(operationsEnv);
 
@@ -84,6 +84,12 @@ pmmTest(
         await expect(
           operationsFleetPage.builders.memberCell(serviceName, member.role.toUpperCase()),
         ).toBeVisible();
+        await expect(
+          operationsFleetPage.builders.memberCell(
+            serviceName,
+            'Not applicable — only a secondary trails the primary, so a primary, a standalone, a router and a single-member set have no replication lag',
+          ),
+        ).toHaveCount(member.role === 'secondary' ? 0 : 1);
       });
     }
   },

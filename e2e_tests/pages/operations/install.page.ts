@@ -3,10 +3,7 @@ import pmmTest from '@fixtures/pmmTest';
 
 export default class OperationsInstallPage extends BasePage {
   readonly url = 'pmm-ui/operations/nodes/install';
-  builders = {
-    startErrorNode: (nodeName: string) =>
-      this.elements.startError.getByRole('link', { exact: true, name: nodeName }),
-  };
+  builders = {};
   buttons = {
     configure: this.page.getByRole('button', { exact: true, name: 'Configure' }),
     enterPassword: this.page.getByRole('option', { exact: true, name: 'Enter one' }),
@@ -15,16 +12,22 @@ export default class OperationsInstallPage extends BasePage {
     review: this.page.getByRole('button', { exact: true, name: 'Review' }),
   };
   elements = {
+    diskSpaceBlocker: this.page.getByRole('listitem').filter({ hasText: /^Free space at the data path on / }),
     diskSpaceWarning: this.page
       .getByRole('alert')
       .filter({ hasText: /needs at least \d+ GiB free at the data path/ }),
+    distributionsMismatch: this.page
+      .getByRole('alert')
+      .filter({ hasText: 'The selected nodes run different Linux distributions' }),
     readOnlyNotice: this.page.getByTestId('read-only-notice'),
-    startError: this.page.getByRole('alert').filter({ hasText: 'Could not start the install:' }),
   };
   inputs = {
     adminPassword: this.page.getByLabel(/^Password/),
     adminPasswordConfirmation: this.page.getByLabel(/^Confirm password/),
     adminUsername: this.page.getByRole('textbox', { exact: true, name: 'Administrator username' }),
+    cluster: this.page.getByRole('combobox', { exact: true, name: 'Cluster' }),
+    dataPath: this.page.getByRole('textbox', { exact: true, name: 'Data path' }),
+    environment: this.page.getByRole('combobox', { exact: true, name: 'Environment' }),
     generatedPassword: this.page
       .getByRole('dialog', { name: 'Save the administrator password' })
       .getByLabel('Password', { exact: true }),

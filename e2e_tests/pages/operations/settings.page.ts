@@ -16,6 +16,7 @@ export default class OperationsSettingsPage extends BasePage {
   builders = {
     defaultValue: (value: string) => this.page.getByText(`Default: ${value}`, { exact: true }),
     field: (label: string) => this.page.getByLabel(label, { exact: true }),
+    help: (text: string) => this.page.getByText(text, { exact: true }),
     resetMessage: (label: string) => this.page.getByText(`${label} reset to its default`, { exact: true }),
     tab: (name: string) => this.page.getByRole('tab', { exact: true, name }),
   };
@@ -30,7 +31,6 @@ export default class OperationsSettingsPage extends BasePage {
   };
   inputs = {};
   messages = {
-    notSaved: this.page.getByRole('alert').filter({ hasText: 'Could not save' }),
     saved: this.page.getByText('Saved', { exact: true }),
   };
 }

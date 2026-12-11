@@ -107,23 +107,82 @@ pmmTest(
 );
 
 pmmTest(
-  'PMM-TXXXX - Verify an install on nodes of different operating systems is refused before it starts, naming each node @operations',
-  async ({ operationsApi, operationsInstallPage, operationsMixedOsTargets }) => {
-    const replicaSetName = `${replicaSetPrefix}-mixed-os`;
+  'PMM-TXXXX - Verify the install wizard refuses nodes of different Linux distributions before Configure, naming each node @operations',
+  async ({ operationsInstallPage, operationsMixedOsTargets, page }) => {
+    await page.goto(
+      `${operationsInstallPage.url}?nodes=${operationsMixedOsTargets.map(({ nodeId }) => nodeId).join(',')}`,
+    );
+    await expect(operationsInstallPage.elements.distributionsMismatch).toBeVisible();
 
-    await operationsInstallPage.open(...operationsMixedOsTargets.map(({ nodeId }) => nodeId));
-    await operationsInstallPage.startInstall(replicaSetName);
-
-    await pmmTest.step('Verify the install is refused, naming each node', async () => {
-      await expect(operationsInstallPage.elements.startError).toContainText(
-        'the selected nodes do not all run the same operating system',
+    for (const { nodeName } of operationsMixedOsTargets) {
+      await expect(operationsInstallPage.elements.distributionsMismatch).toContainText(
+        new RegExp(`(on |, )${nodeName}[,;)]`),
       );
+    }
 
-      for (const { nodeName } of operationsMixedOsTargets) {
-        await expect(operationsInstallPage.builders.startErrorNode(nodeName)).toBeVisible();
-      }
+    await expect(operationsInstallPage.buttons.configure).toBeDisabled();
+  },
+);
 
-      expect(await operationsApi.installs(replicaSetName), 'installs the refusal started').toHaveLength(0);
+pmmTest(
+  'PMM-TXXXX - Verify the install wizard holds Review on a node short of space at the default data path until another data path is chosen @operations',
+  async ({ operationsFaultNodes, operationsInstallPage }) => {
+    const node = operationsFaultNodes.find((faultNode) => faultNode.fault === 'low-disk');
+
+    expect(node?.pmm_node_id ?? '', 'the low-disk fault node runs, registered in PMM').not.toBe('');
+
+    await operationsInstallPage.open(node?.pmm_node_id ?? '');
+    await operationsInstallPage.inputs.replicaSetName.fill(`${replicaSetPrefix}-low-disk`);
+
+    await pmmTest.step('Verify the wizard names the node short of space and holds Review', async () => {
+      await expect(operationsInstallPage.elements.diskSpaceWarning).toContainText(`on ${node?.node_name} (`);
+      await expect(operationsInstallPage.elements.diskSpaceBlocker).toContainText(`on ${node?.node_name} (`);
+      await expect(operationsInstallPage.buttons.review).toBeDisabled();
+    });
+
+    await pmmTest.step('Verify another data path releases Review', async () => {
+      await operationsInstallPage.inputs.dataPath.fill('/data/mongo');
+      await expect(operationsInstallPage.elements.diskSpaceWarning).toHaveCount(0);
+      await expect(operationsInstallPage.buttons.review).toBeEnabled();
+    });
+  },
+);
+
+pmmTest(
+  'PMM-TXXXX - Verify the install wizard refuses a replica set name already used in the same environment and cluster, and holds Review until it is changed @operations',
+  async ({ api, operationsEnv, operationsInstallPage, operationsSpareTarget }) => {
+    const [member] = operationsEnv.clusters
+      .filter((cluster) => cluster.kind === 'replicaset' && cluster.members.length === 1)
+      .flatMap((cluster) => cluster.members);
+
+    expect(member?.pmm_service_id ?? '', 'the stack has a single-member replica set PMM monitors').not.toBe(
+      '',
+    );
+
+    const service = await api.inventoryApi.getServiceById(String(member.pmm_service_id));
+
+    await operationsInstallPage.open(operationsSpareTarget.nodeId);
+    await operationsInstallPage.inputs.environment.fill(service.environment);
+    await operationsInstallPage.inputs.cluster.fill(service.cluster);
+
+    await pmmTest.step(
+      `Verify ${service.replication_set} is refused, naming the service that uses it`,
+      async () => {
+        await operationsInstallPage.inputs.replicaSetName.fill(service.replication_set);
+        await expect(operationsInstallPage.inputs.replicaSetName).toHaveAccessibleDescription(
+          `Replica set name ${service.replication_set} is already used in this environment and cluster by the MongoDB service(s) ${service.service_name}. Choose another name.`,
+          { timeout: Timeouts.THIRTY_SECONDS },
+        );
+        await expect(operationsInstallPage.buttons.review).toBeDisabled();
+      },
+    );
+
+    await pmmTest.step('Verify a free name releases Review', async () => {
+      await operationsInstallPage.inputs.replicaSetName.fill(`${replicaSetPrefix}-free`);
+      await expect(operationsInstallPage.inputs.replicaSetName).toHaveAttribute('aria-invalid', 'false', {
+        timeout: Timeouts.THIRTY_SECONDS,
+      });
+      await expect(operationsInstallPage.buttons.review).toBeEnabled();
     });
   },
 );
