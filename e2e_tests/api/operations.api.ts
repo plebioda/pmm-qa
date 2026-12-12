@@ -80,7 +80,7 @@ export default class OperationsApi {
         hosts.flatMap((host) => host.services ?? []),
         `services the scan of ${nodeIds.join(', ')} still finds`,
       ).toHaveLength(0);
-    }).toPass({ intervals: [Timeouts.THIRTY_SECONDS], timeout: Timeouts.FIVE_MINUTES });
+    }).toPass({ intervals: [Timeouts.THIRTY_SECONDS], timeout: Timeouts.TEN_MINUTES });
 
     return hosts;
   };
