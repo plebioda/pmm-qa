@@ -2,6 +2,8 @@ import BasePage from '@pages/base.page';
 
 export default class OperationsSettingsPage extends BasePage {
   readonly url = 'pmm-ui/operations/settings';
+  readonly credentialFreeScanHelp =
+    "Read each mongod's replica set state and running version without credentials, so a MongoDB 8.1 or later server that requires a login doesn't report its version. Turn off to collect only OS, process and installed version details.";
   readonly fieldsByTab = {
     Advanced: [
       'Scan job timeout (seconds)',
@@ -12,6 +14,20 @@ export default class OperationsSettingsPage extends BasePage {
     ],
     General: ['Automatic node scans', 'Scan every', 'Connect to MongoDB'],
     Scanning: ['Repository check URL', 'Repository timeout (seconds)', 'MongoDB connect timeout (seconds)'],
+  };
+  readonly rangesByTab: Record<string, Record<string, string>> = {
+    Advanced: {
+      'Concurrent scans (jobs at once)': 'A whole number from 1 to 8.',
+      'Consider a scan stuck after (seconds)': 'A whole number greater than zero, at most 86400.',
+      'Job poll interval (seconds)': 'A whole number from 1 to 30.',
+      'Scan job timeout (seconds)': 'A whole number from 60 to 300.',
+      'Scans kept (rows)': 'A whole number from 10 to 1000.',
+    },
+    General: {},
+    Scanning: {
+      'MongoDB connect timeout (seconds)': 'A whole number from 1 to 30.',
+      'Repository timeout (seconds)': 'A whole number from 2 to 30.',
+    },
   };
   builders = {
     defaultValue: (value: string) => this.page.getByText(`Default: ${value}`, { exact: true }),

@@ -85,18 +85,18 @@ pmmTest(
           operationsFleetPage.builders.memberCell(serviceName, member.role.toUpperCase()),
         ).toBeVisible();
         await expect(
-          operationsFleetPage.builders.memberCell(
-            serviceName,
-            'Not applicable — only a secondary trails the primary, so a primary, a standalone, a router and a single-member set have no replication lag',
-          ),
+          operationsFleetPage.builders.memberCell(serviceName, operationsFleetPage.noReplicationLag),
         ).toHaveCount(member.role === 'secondary' ? 0 : 1);
+        await expect(
+          operationsFleetPage.builders.memberCell(serviceName, operationsFleetPage.replicationLag),
+        ).toHaveCount(member.role === 'secondary' ? 1 : 0);
       });
     }
   },
 );
 
 pmmTest(
-  "PMM-TXXXX - Verify a replica set member's details on Fleet Services say where it runs and what it is @operations",
+  "PMM-TXXXX - Verify a replica set member's details on Fleet Services say where it runs, what it is, and its CPU use and free connections as percentages @operations",
   async ({ operationsEnv, operationsFleetPage, page }) => {
     const replicaSets = operationsEnv.clusters.filter((cluster) => cluster.kind === 'replicaset');
 
@@ -122,6 +122,12 @@ pmmTest(
             Version: String(cluster.mongodb_version),
           })) {
             await expect(operationsFleetPage.builders.serviceDetail(serviceName, label)).toHaveText(value);
+          }
+
+          for (const label of ['CPU', 'Connections free']) {
+            await expect(operationsFleetPage.builders.serviceDetail(serviceName, label)).toHaveText(
+              operationsFleetPage.percentage,
+            );
           }
 
           await operationsFleetPage.buttons.closeServiceDetails.click();

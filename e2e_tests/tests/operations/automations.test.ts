@@ -121,6 +121,10 @@ pmmTest(
   'PMM-TXXXX - Verify a scan that joins an open group in the scan history leaves the group open @operations',
   async ({ operationsApi, operationsAutomationsPage, operationsEnv, page }) => {
     const [member] = operationsEnv.clusters.flatMap((cluster) => cluster.members);
+
+    expect(member, 'the stack has a replica set member').toBeDefined();
+    expect(member.pmm_node_id, 'PMM monitors the member').not.toBeNull();
+
     const firstScanId = await operationsApi.triggerScan([String(member.pmm_node_id)]);
 
     await operationsApi.waitForScan(firstScanId);
@@ -136,11 +140,10 @@ pmmTest(
       const groupSize = await operationsAutomationsPage.expandedScanGroupSize();
 
       await operationsApi.waitForScan(await operationsApi.triggerScan([String(member.pmm_node_id)]));
-      await expect(
-        operationsAutomationsPage.builders.expandedScanText(new RegExp(`^${groupSize + 1} scans over `)),
-      ).toBeVisible({
-        timeout: Timeouts.TWO_MINUTES,
-      });
+      await expect(operationsAutomationsPage.elements.expandedScanGroup).toHaveText(
+        new RegExp(`^${groupSize + 1} scans over `),
+        { timeout: Timeouts.TWO_MINUTES },
+      );
       await expect(
         operationsAutomationsPage.builders.scannedNodeAnswered(member.node_name, 'yes'),
       ).toBeVisible();

@@ -1,6 +1,5 @@
 import pmmTest from '@fixtures/pmmTest';
 import { expect } from '@playwright/test';
-import { credentialFreeScanHelp, operationsSettingRanges } from '@testdata/operationsSettings';
 
 const scansKept = { key: 'RUN_RETENTION', label: 'Scans kept', underMinimum: 9, unit: 'rows' };
 
@@ -24,7 +23,7 @@ pmmTest(
           await expect(operationsSettingsPage.builders.field(field)).toBeVisible();
         }
 
-        for (const [field, range] of Object.entries(operationsSettingRanges[tab])) {
+        for (const [field, range] of Object.entries(operationsSettingsPage.rangesByTab[tab])) {
           await expect(operationsSettingsPage.builders.field(field)).toHaveAccessibleDescription(range);
         }
 
@@ -34,7 +33,9 @@ pmmTest(
 
     await pmmTest.step('Verify Connect to MongoDB says scans read MongoDB without credentials', async () => {
       await operationsSettingsPage.builders.tab('General').click();
-      await expect(operationsSettingsPage.builders.help(credentialFreeScanHelp)).toBeVisible();
+      await expect(
+        operationsSettingsPage.builders.help(operationsSettingsPage.credentialFreeScanHelp),
+      ).toBeVisible();
     });
   },
 );

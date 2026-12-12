@@ -3,7 +3,13 @@ import pmmTest from '@fixtures/pmmTest';
 
 export default class OperationsInstallPage extends BasePage {
   readonly url = 'pmm-ui/operations/nodes/install';
-  builders = {};
+  builders = {
+    nodeReadiness: (nodeName: string, text: RegExp) =>
+      this.page
+        .getByRole('row')
+        .filter({ has: this.page.getByRole('cell', { exact: true, name: nodeName }) })
+        .getByText(text),
+  };
   buttons = {
     configure: this.page.getByRole('button', { exact: true, name: 'Configure' }),
     enterPassword: this.page.getByRole('option', { exact: true, name: 'Enter one' }),
@@ -12,6 +18,9 @@ export default class OperationsInstallPage extends BasePage {
     review: this.page.getByRole('button', { exact: true, name: 'Review' }),
   };
   elements = {
+    blockedNode: this.page
+      .getByRole('alert')
+      .filter({ hasText: '1 selected node cannot be installed onto.' }),
     diskSpaceBlocker: this.page.getByRole('listitem').filter({ hasText: /^Free space at the data path on / }),
     diskSpaceWarning: this.page
       .getByRole('alert')
@@ -40,6 +49,9 @@ export default class OperationsInstallPage extends BasePage {
   };
   messages = {};
 
+  readonly nameInUse = (replicaSetName: string, serviceNames: string) =>
+    `Replica set name ${replicaSetName} is already used in this environment and cluster by the MongoDB service(s) ${serviceNames}. Choose another name.`;
+
   install = async (replicaSetName: string, port?: number) =>
     await pmmTest.step(`Install the replica set ${replicaSetName}`, async () => {
       await this.startInstall(replicaSetName, port);
@@ -56,9 +68,11 @@ export default class OperationsInstallPage extends BasePage {
 
   open = async (...nodeIds: string[]) =>
     await pmmTest.step('Open the install wizard on its Configure step', async () => {
-      await this.page.goto(`${this.url}?nodes=${nodeIds.join(',')}`);
+      await this.openOnNodes(nodeIds);
       await this.buttons.configure.click();
     });
+
+  openOnNodes = async (nodeIds: string[]) => await this.page.goto(`${this.url}?nodes=${nodeIds.join(',')}`);
 
   startInstall = async (replicaSetName: string, port?: number) => {
     await this.inputs.replicaSetName.fill(replicaSetName);

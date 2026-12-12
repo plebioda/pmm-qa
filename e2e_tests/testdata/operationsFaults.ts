@@ -33,5 +33,5 @@ export const expectedFault = (fault: string): OperationsFaultExpectation => {
 
 // Where an install on each install fault node of the harness stops, keyed by its fault.
 export const operationsInstallFaults: Record<string, OperationsInstallFaultExpectation> = {
-  'port-busy': { diskWarnings: 0, error: 'port 27017 is already in use', failsAt: 'Checking the node' },
+  'port-busy': { error: 'port 27017 is already in use', failsAt: 'Checking the node' },
 };

@@ -8,7 +8,7 @@ export default class OperationsNodesPage extends BasePage {
       this.builders.nodeRow(nodeName).getByRole('button', { exact: true, name: 'Expand' }),
     failingFilter: (count: number) =>
       this.page.getByRole('button', { exact: true, name: `${count} failing` }),
-    filter: (name: 'All' | 'Monitored' | 'Not monitored' | 'Ready to install') =>
+    filter: (name: 'All' | 'Monitored' | 'Not monitored') =>
       this.page.getByRole('button', { exact: true, name }),
     installButton: (nodeName: string) =>
       this.builders.nodeRow(nodeName).getByRole('button', { exact: true, name: 'Install MongoDB' }),

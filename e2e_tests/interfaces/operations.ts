@@ -59,7 +59,6 @@ export interface OperationsFaultExpectation {
 }
 
 export interface OperationsInstallFaultExpectation {
-  diskWarnings: number;
   error: string;
   failsAt: string;
 }

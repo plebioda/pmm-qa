@@ -4,14 +4,18 @@ import { tableDataRows } from '@helpers/tableLocators';
 export default class OperationsFleetPage extends BasePage {
   readonly url = 'pmm-ui/operations';
   readonly clusterTypeLabels = { replicaset: 'Replica set', sharded: 'Sharded', standalone: 'Standalone' };
+  readonly noReplicationLag =
+    'Not applicable — only a secondary trails the primary, so a primary, a standalone, a router and a single-member set have no replication lag';
+  readonly percentage = /^\d+\.\d%$/;
   readonly processLabels = { arbiter: 'Arbiter', mongod: 'mongod' };
+  readonly replicationLag = /^\d+[dhms]( \d+[dhms])?$/;
   builders = {
     clusterCell: (clusterName: string, type: string, text: string) =>
       this.page
         .getByRole('row')
         .filter({ has: this.page.getByRole('cell', { exact: true, name: `${clusterName} ${type}` }) })
         .getByRole('cell', { exact: true, name: text }),
-    memberCell: (serviceName: string, text: string) =>
+    memberCell: (serviceName: string, text: RegExp | string) =>
       this.builders.memberRow(serviceName).getByRole('cell', { exact: true, name: text }),
     memberRow: (serviceName: string) =>
       this.page.getByRole('row').filter({

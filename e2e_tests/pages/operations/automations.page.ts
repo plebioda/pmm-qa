@@ -10,7 +10,6 @@ export default class OperationsAutomationsPage extends BasePage {
       this.builders.installPanel(replicaSetName).getByRole('button', { exact: true, name: 'Abort' }),
     expandedScanCell: (text: string) =>
       this.elements.expandedScan.getByRole('cell', { exact: true, name: text }),
-    expandedScanText: (text: RegExp) => this.elements.expandedScan.getByText(text),
     failedStep: (replicaSetName: string, step: string, error: string) =>
       this.builders
         .installStep(replicaSetName, step, 'Failed')
@@ -56,6 +55,10 @@ export default class OperationsAutomationsPage extends BasePage {
       this.builders.scannedNode(nodeName).getByText(/ \(no answer\)$/),
     stepCell: (replicaSetName: string, text: string) =>
       this.builders.installPanel(replicaSetName).getByRole('table').getByRole('cell', { name: text }),
+    stepDetailsButton: (replicaSetName: string) =>
+      this.builders
+        .installPanel(replicaSetName)
+        .getByRole('button', { exact: true, name: 'Show step details' }),
   };
   buttons = {
     confirmAbort: this.page
@@ -69,6 +72,10 @@ export default class OperationsAutomationsPage extends BasePage {
     expandedScan: this.page
       .locator(tableDataRows)
       .filter({ has: this.page.getByRole('cell', { exact: true, name: 'Collapse' }) }),
+    expandedScanGroup: this.page
+      .locator(tableDataRows)
+      .filter({ has: this.page.getByRole('cell', { exact: true, name: 'Collapse' }) })
+      .getByTestId('om-run-group-span'),
     // The history lists the newest scan first; a scheduled scan skipped while another ran is a row of its own.
     latestFullScan: this.page
       .locator(tableDataRows)
@@ -88,11 +95,10 @@ export default class OperationsAutomationsPage extends BasePage {
   inputs = {};
   messages = {};
 
-  expandedScanGroupSize = async () => {
-    const span = this.builders.expandedScanText(/^\d+ scans over /);
-
-    return (await span.count()) === 0 ? 1 : Number.parseInt((await span.textContent()) ?? '', 10);
-  };
+  expandedScanGroupSize = async () =>
+    (await this.elements.expandedScanGroup.count()) === 0
+      ? 1
+      : Number.parseInt((await this.elements.expandedScanGroup.textContent()) ?? '', 10);
 
   startScan = async (button: Locator) => {
     const [response] = await Promise.all([

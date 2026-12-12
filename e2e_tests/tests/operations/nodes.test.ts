@@ -54,7 +54,7 @@ pmmTest(
 );
 
 pmmTest(
-  'PMM-TXXXX - Verify Scan on a node, or Scan selected on chosen nodes, in Nodes scans only those nodes, and the scan history shows they answered @operations',
+  'PMM-TXXXX - Verify Scan on a node, or Scan selected on chosen nodes, in Nodes scans only those nodes and holds only their Scan while it runs, and the scan history shows they answered @operations',
   async ({
     operationsApi,
     operationsAutomationsPage,
@@ -69,21 +69,27 @@ pmmTest(
     expect(member.pmm_node_id, 'PMM monitors the member').not.toBeNull();
     expect(otherMember, 'the stack has a second replica set member').toBeDefined();
 
-    const scanId = await pmmTest.step('Scan the member from its row once no other scan runs', async () => {
-      await page.goto(operationsNodesPage.url);
-      await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
-        timeout: Timeouts.TEN_MINUTES,
-      });
+    const scanId = await pmmTest.step(
+      'Scan the member from its row once no other scan runs, and verify only its Scan and Scan all wait',
+      async () => {
+        await page.goto(operationsNodesPage.url);
+        await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
+          timeout: Timeouts.TEN_MINUTES,
+        });
 
-      const scan = await operationsAutomationsPage.startScan(
-        operationsNodesPage.builders.scanButton(member.node_name),
-      );
+        const scan = await operationsAutomationsPage.startScan(
+          operationsNodesPage.builders.scanButton(member.node_name),
+        );
 
-      expect(scan.status, 'PMM Extensions starts the scan').toEqual(200);
-      expect(scan.scanId, 'the scan has an id').not.toEqual('');
+        expect(scan.status, 'PMM Extensions starts the scan').toEqual(200);
+        expect(scan.scanId, 'the scan has an id').not.toEqual('');
+        await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeDisabled();
+        await expect(operationsNodesPage.buttons.scanAll).toBeDisabled();
+        await expect(operationsNodesPage.builders.scanButton(otherMember.node_name)).toBeEnabled();
 
-      return scan.scanId;
-    });
+        return scan.scanId;
+      },
+    );
 
     await pmmTest.step(
       'Verify the scan history shows a scan of that node alone, which it answered',
@@ -117,6 +123,7 @@ pmmTest(
         await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
           timeout: Timeouts.TEN_MINUTES,
         });
+        await expect(operationsNodesPage.buttons.scanAll).toBeEnabled();
         await operationsNodesPage.selectNodes([member.node_name, operationsSpareTarget.nodeName]);
 
         const scan = await operationsAutomationsPage.startScan(operationsNodesPage.buttons.scanSelected);
@@ -237,38 +244,6 @@ pmmTest(
       await operationsNodesPage.builders.filter('All').click();
       await expect(memberRow).toBeVisible();
       await expect(emptyRow).toBeVisible();
-    });
-  },
-);
-
-pmmTest(
-  'PMM-TXXXX - Verify a running scan holds Scan only on the nodes it scans, and Scan all until it ends @operations',
-  async ({ operationsApi, operationsAutomationsPage, operationsEnv, operationsNodesPage, page }) => {
-    const [member, otherMember] = operationsEnv.clusters.flatMap((cluster) => cluster.members);
-
-    expect(otherMember, 'the stack has two replica set members').toBeDefined();
-
-    await page.goto(operationsNodesPage.url);
-    await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
-      timeout: Timeouts.TEN_MINUTES,
-    });
-
-    const { scanId } = await operationsAutomationsPage.startScan(
-      operationsNodesPage.builders.scanButton(member.node_name),
-    );
-
-    await pmmTest.step('Verify only the scanned node and Scan all wait for the scan', async () => {
-      await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeDisabled();
-      await expect(operationsNodesPage.buttons.scanAll).toBeDisabled();
-      await expect(operationsNodesPage.builders.scanButton(otherMember.node_name)).toBeEnabled();
-    });
-
-    await pmmTest.step('Verify Scan comes back once the scan ends', async () => {
-      await operationsApi.waitForScan(scanId);
-      await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
-        timeout: Timeouts.THIRTY_SECONDS,
-      });
-      await expect(operationsNodesPage.buttons.scanAll).toBeEnabled();
     });
   },
 );
