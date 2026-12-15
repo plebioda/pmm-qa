@@ -51,7 +51,6 @@ export interface OperationsFaultNode extends OperationsNode {
 }
 
 export interface OperationsInstallNode {
-  container: string;
   nodeId: string;
   nodeName: string;
 }

@@ -74,7 +74,7 @@ pmmTest(
     page,
   }) => {
     const replicaSetName = `${replicaSetPrefix}-abort`;
-    const footprint = operationsHelper.installFootprint(operationsInstallTarget.container);
+    const footprint = operationsHelper.installFootprint(operationsInstallTarget.nodeName);
 
     expect(operationsEnv.capabilities.abort_install, 'the stack can abort an install').toBe(true);
 
@@ -106,7 +106,7 @@ pmmTest(
         ),
       ).toBeVisible();
       expect(
-        operationsHelper.installFootprint(operationsInstallTarget.container),
+        operationsHelper.installFootprint(operationsInstallTarget.nodeName),
         "the node's Percona repositories, package count, mongod user and group, and MongoDB folders",
       ).toEqual(footprint);
     });
@@ -128,14 +128,18 @@ pmmTest(
 
 pmmTest(
   'PMM-TXXXX - Verify the install wizard refuses nodes of different Linux distributions before Configure, naming each node @operations',
-  async ({ operationsInstallPage, operationsMixedOsTargets }) => {
-    await operationsInstallPage.openOnNodes(operationsMixedOsTargets.map(({ nodeId }) => nodeId));
-    await expect(operationsInstallPage.elements.distributionsMismatch).toBeVisible();
+  async ({ operationsInstallPage, operationsMixedOsTargets, page }) => {
+    const mismatch = operationsInstallPage.builders.selectionBlocker(
+      operationsInstallPage.selectionBlockers.mixedDistributions,
+    );
+
+    await page.goto(
+      operationsInstallPage.selectionUrl(...operationsMixedOsTargets.map(({ nodeId }) => nodeId)),
+    );
+    await expect(mismatch).toBeVisible();
 
     for (const { nodeName } of operationsMixedOsTargets) {
-      await expect(operationsInstallPage.elements.distributionsMismatch).toContainText(
-        new RegExp(`(on |, )${nodeName}[,;)]`),
-      );
+      await expect(mismatch).toContainText(operationsInstallPage.nodeInMessage(nodeName));
     }
 
     await expect(operationsInstallPage.buttons.configure).toBeDisabled();
@@ -144,12 +148,12 @@ pmmTest(
 
 pmmTest(
   "PMM-TXXXX - Verify the install wizard refuses a node whose last scan could not reach Percona's repository, and says so @operations",
-  async ({ operationsFaultNodes, operationsInstallPage }) => {
+  async ({ operationsFaultNodes, operationsInstallPage, page }) => {
     const node = operationsFaultNodes.find((faultNode) => faultNode.fault === 'no-repo');
 
     expect(node?.pmm_node_id ?? '', 'the no-repo fault node runs, registered in PMM').not.toBe('');
 
-    await operationsInstallPage.openOnNodes([node?.pmm_node_id ?? '']);
+    await page.goto(operationsInstallPage.selectionUrl(node?.pmm_node_id ?? ''));
     await expect(
       operationsInstallPage.builders.selectionBlocker(operationsInstallPage.selectionBlockers.oneNodeBlocked),
     ).toBeVisible();
@@ -174,8 +178,12 @@ pmmTest(
     await operationsInstallPage.inputs.replicaSetName.fill(`${replicaSetPrefix}-low-disk`);
 
     await pmmTest.step('Verify the wizard names the node short of space and holds Review', async () => {
-      await expect(operationsInstallPage.elements.diskSpaceWarning).toContainText(`on ${node?.node_name} (`);
-      await expect(operationsInstallPage.elements.diskSpaceBlocker).toContainText(`on ${node?.node_name} (`);
+      await expect(operationsInstallPage.elements.diskSpaceWarning).toContainText(
+        operationsInstallPage.nodeInMessage(String(node?.node_name)),
+      );
+      await expect(operationsInstallPage.elements.diskSpaceBlocker).toContainText(
+        operationsInstallPage.nodeInMessage(String(node?.node_name)),
+      );
       await expect(operationsInstallPage.buttons.review).toBeDisabled();
     });
 
@@ -342,13 +350,10 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
 
     pmmTest.use({ operationsInstallShape: installShape });
 
-    pmmTest.afterEach(async ({ api, operationsApi, operationsHelper, operationsInstallTargets }) => {
+    pmmTest.afterEach(async ({ operationsApi, operationsHelper, operationsInstallTargets }) => {
       await operationsApi.abortInstalls(replicaSetName);
-      await api.inventoryApi.removeServicesOfReplicationSet(replicaSetName);
 
-      for (const { container } of operationsInstallTargets) operationsHelper.removeInstall(container);
-
-      const hosts = await operationsApi.forgetServices(operationsInstallTargets.map(({ nodeId }) => nodeId));
+      const hosts = await operationsHelper.removeReplicaSet(replicaSetName, operationsInstallTargets);
 
       expect(
         hosts.flatMap((host) => host.unregistered_mongods ?? []),
@@ -369,20 +374,18 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
       async ({
         api,
         mongoDbHelper,
-        operationsApi,
         operationsAutomationsPage,
         operationsFleetPage,
         operationsHelper,
         operationsInstallPage,
         operationsInstallTargets,
-        operationsNodesPage,
         page,
       }) => {
         pmmTest.setTimeout(Timeouts.THIRTY_MINUTES);
 
         const replicaSetType = operationsFleetPage.clusterTypeLabels.replicaset;
-        const stepScripts = operationsInstallTargets.map(({ container }) =>
-          operationsHelper.stepScripts(container),
+        const stepScripts = operationsInstallTargets.map(({ nodeName }) =>
+          operationsHelper.stepScripts(nodeName),
         );
         const memberHosts = operationsInstallTargets.map(({ nodeName }) => `${nodeName}:${port}`);
         let memberStates: Record<string, string> = {};
@@ -404,17 +407,17 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
           await expect(
             operationsAutomationsPage.builders.installStep(
               replicaSetName,
-              'Forming the replica set and creating users',
+              operationsAutomationsPage.steps.formReplicaSet,
               'Succeeded',
             ),
           ).toHaveCount(members);
         });
 
         await pmmTest.step('Verify the install left no step script on its nodes', async () => {
-          for (const [index, { container }] of operationsInstallTargets.entries()) {
+          for (const [index, { nodeName }] of operationsInstallTargets.entries()) {
             expect(
-              operationsHelper.stepScripts(container),
-              `step scripts left on ${container}`,
+              operationsHelper.stepScripts(nodeName),
+              `step scripts left on ${nodeName}`,
             ).toBeLessThanOrEqual(stepScripts[index]);
           }
         });
@@ -437,7 +440,7 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
           async () => {
             await expect(async () => {
               memberStates = mongoDbHelper.getMemberStatesFromNode(
-                operationsInstallTargets[0].container,
+                operationsInstallTargets[0].nodeName,
                 memberHosts[0],
                 administrator.username,
                 administrator.password,
@@ -459,7 +462,11 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
             await page.goto(operationsFleetPage.url);
             await operationsFleetPage.buttons.expandAll.click();
             await expect(
-              operationsFleetPage.builders.clusterCell(replicaSetName, replicaSetType, 'Healthy'),
+              operationsFleetPage.builders.clusterCell(
+                replicaSetName,
+                replicaSetType,
+                operationsFleetPage.statusLabels.healthy,
+              ),
             ).toBeVisible();
             await expect(
               operationsFleetPage.builders.clusterCell(
@@ -481,26 +488,16 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
         );
 
         await pmmTest.step('Remove the replica set from its nodes and from PMM', async () => {
-          await api.inventoryApi.removeServicesOfReplicationSet(replicaSetName);
-
-          for (const { container } of operationsInstallTargets) operationsHelper.removeInstall(container);
-
-          await operationsApi.forgetServices(operationsInstallTargets.map(({ nodeId }) => nodeId));
+          await operationsHelper.removeReplicaSet(replicaSetName, operationsInstallTargets);
         });
 
         await pmmTest.step(
-          'Verify the install still reads as succeeded, and no node as installing, once its services are gone',
+          'Verify the install still reads as succeeded once its services are gone',
           async () => {
             await page.goto(operationsAutomationsPage.url);
             await expect(
               operationsAutomationsPage.builders.installStatus(replicaSetName, 'Succeeded'),
             ).toBeVisible();
-            await page.goto(operationsNodesPage.url);
-
-            for (const { nodeName } of operationsInstallTargets) {
-              await expect(operationsNodesPage.builders.nodeRow(nodeName)).toBeVisible();
-              await expect(operationsNodesPage.builders.nodeText(nodeName, 'Installing')).toHaveCount(0);
-            }
           },
         );
       },

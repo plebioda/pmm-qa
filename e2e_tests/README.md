@@ -55,12 +55,14 @@ sets up; without them it fails on the missing backup-tools Deployment. It is kep
 [pom-workspace](https://github.com/Percona-Lab/pom-workspace) harness, through its `./om e2e`. They read the clusters,
 members and nodes from the JSON `OM_E2E_ENV` names, which `./om e2e env` writes with this suite's `.env`, and skip
 when it is unset. The fault node tests also skip until `./om start faults` runs the fault nodes, and need all of them.
-The install tests start MongoDB installs on the install fault nodes and on empty install targets, one alone and three
-of one operating system together; the fault installs fail and one is aborted, each rolling back, and `afterEach`
-aborts any install a failed test left running. Operations has no uninstall yet, so after a successful install
-`afterEach` removes the replica set's services from PMM, removes MongoDB from each target with `docker exec` the way
-an install's rollback does, and rescans the targets until Operations finds them empty again; it needs the Docker host
-that runs the stack's nodes. The role tests create a Viewer and an Editor user, sign in as each, and delete them
+The install tests start MongoDB installs on the port-busy fault node and on empty install targets, one alone and three
+Rocky Linux ones together; the fault install fails and one install is aborted, each rolling back, and `afterEach`
+aborts any install a failed test left running. The abort test and the successful installs read and change their
+targets with `docker exec`, so they need the Docker host that runs the stack's nodes. Operations has no uninstall yet,
+so a successful install test removes the replica set's services from PMM, undoes the install on each target from the
+run record the install leaves there (the packages it added, the Percona repository files, the mongod user and group
+and the directories it made), and rescans the targets until Operations finds them empty again; `afterEach` does the
+same when the test stops early. The role tests create a Viewer and an Editor user, sign in as each, and delete them
 again. The Settings test changes one scan setting and resets it, the switch test turns Operations off and on again in
 PMM's settings, and the node removal test removes one empty target's entry until a scan brings it back; each
 `afterEach` puts its change back through the API.

@@ -12,6 +12,7 @@ export default class OperationsInstallPage extends BasePage {
     replicaSet: 'Replica set',
   };
   readonly selectionBlockers = {
+    mixedDistributions: /^The selected nodes run different Linux distributions/,
     nodeCount: (selected: number) =>
       `Select exactly one node for a single-member replica set, or three for a three-member one. ${selected} selected.`,
     oneNodeBlocked:
@@ -28,7 +29,8 @@ export default class OperationsInstallPage extends BasePage {
         .getByRole('row')
         .filter({ has: this.page.getByRole('rowheader', { exact: true, name: setting }) })
         .getByRole('cell', { exact: true, name: value }),
-    selectionBlocker: (blocker: string) => this.elements.cannotConfigure.getByText(blocker, { exact: true }),
+    selectionBlocker: (blocker: RegExp | string) =>
+      this.elements.cannotConfigure.getByText(blocker, { exact: true }),
     title: (nodeName: string) =>
       this.page.getByRole('heading', { exact: true, level: 1, name: `Install MongoDB on ${nodeName}` }),
   };
@@ -48,12 +50,10 @@ export default class OperationsInstallPage extends BasePage {
     diskSpaceWarning: this.page
       .getByRole('alert')
       .filter({ hasText: /needs at least \d+ GiB free at the data path/ }),
-    distributionsMismatch: this.page
-      .getByRole('alert')
-      .filter({ hasText: 'The selected nodes run different Linux distributions' }),
     noNodesSelected: this.page
       .getByRole('alert')
       .filter({ hasText: 'No nodes selected. Pick the nodes to install on from the Nodes page.' }),
+    passwordDialog: this.page.getByRole('dialog', { name: 'Save the administrator password' }),
     readOnlyNotice: this.page.getByTestId('read-only-notice'),
   };
   inputs = {
@@ -63,12 +63,8 @@ export default class OperationsInstallPage extends BasePage {
     cluster: this.page.getByRole('combobox', { exact: true, name: 'Cluster' }),
     dataPath: this.page.getByRole('textbox', { exact: true, name: 'Data path' }),
     environment: this.page.getByRole('combobox', { exact: true, name: 'Environment' }),
-    generatedPassword: this.page
-      .getByRole('dialog', { name: 'Save the administrator password' })
-      .getByLabel('Password', { exact: true }),
-    generatedUsername: this.page
-      .getByRole('dialog', { name: 'Save the administrator password' })
-      .getByRole('textbox', { exact: true, name: 'Username' }),
+    generatedPassword: this.elements.passwordDialog.getByLabel('Password', { exact: true }),
+    generatedUsername: this.elements.passwordDialog.getByRole('textbox', { exact: true, name: 'Username' }),
     passwordMode: this.page.getByRole('combobox', { name: /^Administrator password/ }),
     port: this.page.getByRole('spinbutton', { exact: true, name: 'Port' }),
     replicaSetName: this.page.getByRole('textbox', { exact: true, name: 'Replica set name' }),
@@ -77,11 +73,18 @@ export default class OperationsInstallPage extends BasePage {
 
   readonly nameInUse = (replicaSetName: string, serviceNames: string) =>
     `Replica set name ${replicaSetName} is already used in this environment and cluster by the MongoDB service(s) ${serviceNames}. Choose another name.`;
+
+  readonly nodeInMessage = (nodeName: string) => new RegExp(`(on |, )${nodeName}[,;) ]`);
   readonly selectionUrl = (...nodeIds: string[]) => `${this.url}?nodes=${nodeIds.join(',')}`;
 
   install = async (replicaSetName: string, port?: number) =>
     await pmmTest.step(`Install the replica set ${replicaSetName}`, async () => {
-      await this.startInstall(replicaSetName, port);
+      await this.inputs.replicaSetName.fill(replicaSetName);
+
+      if (port) await this.inputs.port.fill(String(port));
+
+      await this.buttons.review.click();
+      await this.buttons.install.click();
 
       const administrator = {
         password: await this.inputs.generatedPassword.inputValue(),
@@ -95,18 +98,7 @@ export default class OperationsInstallPage extends BasePage {
 
   open = async (...nodeIds: string[]) =>
     await pmmTest.step('Open the install wizard on its Configure step', async () => {
-      await this.openOnNodes(nodeIds);
+      await this.page.goto(this.selectionUrl(...nodeIds));
       await this.buttons.configure.click();
     });
-
-  openOnNodes = async (nodeIds: string[]) => await this.page.goto(this.selectionUrl(...nodeIds));
-
-  startInstall = async (replicaSetName: string, port?: number) => {
-    await this.inputs.replicaSetName.fill(replicaSetName);
-
-    if (port) await this.inputs.port.fill(String(port));
-
-    await this.buttons.review.click();
-    await this.buttons.install.click();
-  };
 }
