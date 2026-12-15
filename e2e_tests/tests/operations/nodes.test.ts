@@ -50,10 +50,13 @@ pmmTest(
 
     for (const node of operationsFaultNodes) {
       const expected = expectedFault(node.fault);
-      const texts =
-        expected.scanFails === 'node'
-          ? [expected.automation, operationsNodesPage.scansFailing(String(expected.scanError))]
-          : [expected.automation];
+      const texts = [
+        expected.automation,
+        ...(expected.scanFails === 'node'
+          ? [operationsNodesPage.scansFailing(String(expected.scanError))]
+          : []),
+        ...(expected.notReady ? [expected.notReady] : []),
+      ];
 
       await pmmTest.step(`Verify ${node.node_name}`, async () => {
         for (const text of texts) {
@@ -69,7 +72,7 @@ pmmTest(
 );
 
 pmmTest(
-  'PMM-TXXXX - Verify Scan on a node, or Scan selected on chosen nodes, in Nodes scans only those nodes, and the scan history shows they answered @operations',
+  'PMM-TXXXX - Verify Scan on a node, or Scan selected on chosen nodes, in Nodes scans only those nodes and holds only their Scan while it runs, and the scan history shows they answered @operations',
   async ({
     operationsApi,
     operationsAutomationsPage,
@@ -84,21 +87,27 @@ pmmTest(
     expect(member.pmm_node_id, 'PMM monitors the member').not.toBeNull();
     expect(otherMember, 'the stack has a second replica set member').toBeDefined();
 
-    const scanId = await pmmTest.step('Scan the member from its row once no other scan runs', async () => {
-      await page.goto(operationsNodesPage.url);
-      await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
-        timeout: Timeouts.TEN_MINUTES,
-      });
+    const scanId = await pmmTest.step(
+      'Scan the member from its row once no other scan runs, and verify only its Scan and Scan all wait',
+      async () => {
+        await page.goto(operationsNodesPage.url);
+        await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
+          timeout: Timeouts.TEN_MINUTES,
+        });
 
-      const scan = await operationsAutomationsPage.startScan(
-        operationsNodesPage.builders.scanButton(member.node_name),
-      );
+        const scan = await operationsAutomationsPage.startScan(
+          operationsNodesPage.builders.scanButton(member.node_name),
+        );
 
-      expect(scan.status, 'PMM Extensions starts the scan').toEqual(200);
-      expect(scan.scanId, 'the scan has an id').not.toEqual('');
+        expect(scan.status, 'PMM Extensions starts the scan').toEqual(200);
+        expect(scan.scanId, 'the scan has an id').not.toEqual('');
+        await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeDisabled();
+        await expect(operationsNodesPage.buttons.scanAll).toBeDisabled();
+        await expect(operationsNodesPage.builders.scanButton(otherMember.node_name)).toBeEnabled();
 
-      return scan.scanId;
-    });
+        return scan.scanId;
+      },
+    );
 
     await pmmTest.step(
       'Verify the scan history shows a scan of that node alone, which it answered',
@@ -136,6 +145,7 @@ pmmTest(
         await expect(operationsNodesPage.builders.scanButton(member.node_name)).toBeEnabled({
           timeout: Timeouts.TEN_MINUTES,
         });
+        await expect(operationsNodesPage.buttons.scanAll).toBeEnabled();
         await operationsNodesPage.selectNodes([member.node_name, operationsSpareTarget.nodeName]);
 
         const scan = await operationsAutomationsPage.startScan(operationsNodesPage.buttons.scanSelected);
@@ -198,7 +208,7 @@ pmmTest(
 );
 
 pmmTest(
-  'PMM-TXXXX - Verify Install MongoDB in Automations opens Nodes on the nodes PMM does not monitor, and each Nodes filter keeps only the nodes it names @operations',
+  'PMM-TXXXX - Verify Install MongoDB in Automations opens Nodes on the nodes ready to install, and each Nodes filter keeps only the nodes it names @operations',
   async ({
     operationsAutomationsPage,
     operationsEnv,
@@ -218,13 +228,23 @@ pmmTest(
     const emptyRow = operationsNodesPage.builders.nodeRow(operationsSpareTarget.nodeName);
     const memberRow = operationsNodesPage.builders.nodeRow(member.node_name);
 
-    await pmmTest.step('Open Nodes from Install MongoDB in Automations', async () => {
-      await page.goto(operationsAutomationsPage.url);
-      await operationsAutomationsPage.buttons.installMongoDb.click();
-      await expect(operationsNodesPage.elements.title).toBeVisible();
-      await expect(emptyRow).toBeVisible();
-      await expect(memberRow).toHaveCount(0);
-    });
+    await pmmTest.step(
+      'Open Nodes from Install MongoDB in Automations, on the nodes ready to install',
+      async () => {
+        await page.goto(operationsAutomationsPage.url);
+        await operationsAutomationsPage.buttons.installMongoDb.click();
+        await expect(operationsNodesPage.elements.title).toBeVisible();
+        await expect(emptyRow).toBeVisible();
+        await expect(memberRow).toHaveCount(0);
+
+        for (const node of operationsFaultNodes) {
+          await expect(
+            operationsNodesPage.builders.nodeRow(node.node_name),
+            `${node.node_name} is listed only when it is ready to install`,
+          ).toHaveCount(expectedFault(node.fault).automation === 'Ready' ? 1 : 0);
+        }
+      },
+    );
 
     await pmmTest.step('Verify Monitored keeps the replica set member and drops the empty node', async () => {
       await operationsNodesPage.builders.filter('Monitored').click();
@@ -247,6 +267,31 @@ pmmTest(
       await operationsNodesPage.builders.filter('All').click();
       await expect(memberRow).toBeVisible();
       await expect(emptyRow).toBeVisible();
+    });
+  },
+);
+
+pmmTest(
+  'PMM-TXXXX - Verify Nodes search keeps a node whose name contains the text, and not one whose name only holds its letters in order @operations',
+  async ({ operationsEnv, operationsNodesPage, operationsSpareTarget, page }) => {
+    const [member] = operationsEnv.clusters.flatMap((cluster) => cluster.members);
+    const memberRow = operationsNodesPage.builders.nodeRow(member.node_name);
+    const lettersInOrder = member.node_name.replace('-', '');
+
+    expect(lettersInOrder, `${member.node_name} has a hyphen to leave out`).not.toBe(member.node_name);
+
+    await page.goto(operationsNodesPage.url);
+    await operationsNodesPage.buttons.showSearch.click();
+
+    await pmmTest.step('Verify part of a node name keeps that node', async () => {
+      await operationsNodesPage.inputs.search.fill(member.node_name.slice(1));
+      await expect(memberRow).toBeVisible();
+      await expect(operationsNodesPage.builders.nodeRow(operationsSpareTarget.nodeName)).toHaveCount(0);
+    });
+
+    await pmmTest.step('Verify the name with a letter left out matches nothing', async () => {
+      await operationsNodesPage.inputs.search.fill(lettersInOrder);
+      await expect(memberRow).toHaveCount(0);
     });
   },
 );

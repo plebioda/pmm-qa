@@ -63,7 +63,7 @@ pmmTest(
 );
 
 pmmTest(
-  "PMM-TXXXX - Verify Fleet Services lists every replica set member up, and a member's details say where it runs and what it is @operations",
+  "PMM-TXXXX - Verify Fleet Services lists every replica set member up with replication lag only on a secondary, and a member's details say where it runs, what it is, and its CPU use and free connections as percentages @operations",
   async ({ operationsEnv, operationsFleetPage, page }) => {
     const replicaSets = operationsEnv.clusters.filter((cluster) => cluster.kind === 'replicaset');
 
@@ -85,6 +85,12 @@ pmmTest(
           await expect(
             operationsFleetPage.builders.memberCell(serviceName, operationsFleetPage.up),
           ).toBeVisible();
+          await expect(
+            operationsFleetPage.builders.memberCell(serviceName, operationsFleetPage.noReplicationLag),
+          ).toHaveCount(member.role === 'secondary' ? 0 : 1);
+          await expect(
+            operationsFleetPage.builders.memberCell(serviceName, operationsFleetPage.replicationLag),
+          ).toHaveCount(member.role === 'secondary' ? 1 : 0);
           await operationsFleetPage.builders.memberCell(serviceName, memberState).click();
 
           for (const [label, value] of Object.entries({
@@ -96,6 +102,12 @@ pmmTest(
             Version: String(cluster.mongodb_version),
           })) {
             await expect(operationsFleetPage.builders.serviceDetail(serviceName, label)).toHaveText(value);
+          }
+
+          for (const label of ['CPU', 'Connections free']) {
+            await expect(operationsFleetPage.builders.serviceDetail(serviceName, label)).toHaveText(
+              operationsFleetPage.percentage,
+            );
           }
 
           await operationsFleetPage.buttons.closeServiceDetails.click();
