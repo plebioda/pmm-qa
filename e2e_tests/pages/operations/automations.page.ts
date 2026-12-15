@@ -6,7 +6,14 @@ import apiEndpoints from '@helpers/apiEndpoints';
 export default class OperationsAutomationsPage extends BasePage {
   readonly url = 'pmm-ui/operations/automations';
   readonly adminRoleRequired = 'Admin role required';
-  readonly steps = { installPackages: 'Installing packages', removePackages: 'Removing packages' };
+  private readonly expandedRow = this.page
+    .locator(tableDataRows)
+    .filter({ has: this.page.getByRole('cell', { exact: true, name: 'Collapse' }) });
+  readonly steps = {
+    formReplicaSet: 'Forming the replica set and creating users',
+    installPackages: 'Installing packages',
+    removePackages: 'Removing packages',
+  };
   builders = {
     abortButton: (replicaSetName: string) =>
       this.builders.installPanel(replicaSetName).getByRole('button', { exact: true, name: 'Abort' }),
@@ -74,13 +81,8 @@ export default class OperationsAutomationsPage extends BasePage {
     scansTab: this.page.getByRole('tab', { exact: true, name: 'Scans' }),
   };
   elements = {
-    expandedScan: this.page
-      .locator(tableDataRows)
-      .filter({ has: this.page.getByRole('cell', { exact: true, name: 'Collapse' }) }),
-    expandedScanGroup: this.page
-      .locator(tableDataRows)
-      .filter({ has: this.page.getByRole('cell', { exact: true, name: 'Collapse' }) })
-      .getByTestId('om-run-group-span'),
+    expandedScan: this.expandedRow,
+    expandedScanGroup: this.expandedRow.getByTestId('om-run-group-span'),
     // The history lists the newest scan first; a scheduled scan skipped while another ran is a row of its own.
     latestFullScan: this.page
       .locator(tableDataRows)
@@ -100,6 +102,7 @@ export default class OperationsAutomationsPage extends BasePage {
   inputs = {};
   messages = {};
 
+  readonly scanGroupSize = (scans: number) => new RegExp(`^${scans} scans over `);
   readonly scanUrl = (scanId: string) => `${this.url}?tab=scans&expand=${scanId}`;
 
   expandedScanGroupSize = async () =>

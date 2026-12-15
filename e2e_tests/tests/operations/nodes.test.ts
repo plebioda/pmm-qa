@@ -274,7 +274,10 @@ pmmTest(
 pmmTest(
   'PMM-TXXXX - Verify Nodes search keeps a node whose name contains the text, and not one whose name only holds its letters in order @operations',
   async ({ operationsEnv, operationsNodesPage, operationsSpareTarget, page }) => {
-    const [member] = operationsEnv.clusters.flatMap((cluster) => cluster.members);
+    const [member] = replicaSetMembers(operationsEnv);
+
+    expect(member, 'the stack has a replica set member').toBeDefined();
+
     const memberRow = operationsNodesPage.builders.nodeRow(member.node_name);
     const lettersInOrder = member.node_name.replace('-', '');
 

@@ -45,7 +45,6 @@ export default class OperationsApi {
     }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.TEN_MINUTES });
   };
 
-  // PMM Extensions keeps a removed service until it next syncs PMM's inventory (every minute on the harness stack).
   // Each call PMM keeps for an admin, sent as the signed-in user against ids nothing has.
   adminOnlyCallStatuses = async () => {
     const { bootstrapRuns, config, hosts, scans, services } = apiEndpoints.operations;
@@ -63,6 +62,7 @@ export default class OperationsApi {
     ) as Record<keyof typeof calls, number>;
   };
 
+  // PMM Extensions keeps a removed service until it next syncs PMM's inventory (every minute on the harness stack).
   forgetServices = async (nodeIds: string[]) => {
     let hosts = await Promise.all(nodeIds.map(async (nodeId) => await this.getHost(nodeId)));
 
