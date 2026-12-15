@@ -3,7 +3,6 @@ import pmmTest from '@fixtures/pmmTest';
 
 export default class OperationsInstallPage extends BasePage {
   readonly url = 'pmm-ui/operations/nodes/install';
-  readonly mixedOsRefusal = 'the selected nodes do not all run the same operating system';
   readonly passwordEntered = 'Entered';
   readonly readOnlyText = "You don't have permission to install MongoDB.";
   readonly reviewSettings = {
@@ -19,7 +18,7 @@ export default class OperationsInstallPage extends BasePage {
       '1 selected node cannot be installed onto. Fix each one on the node itself, or go back and change the selection.',
   };
   builders = {
-    nodeReadiness: (nodeName: string, readiness: 'Not a target' | 'Ready') =>
+    nodeReadiness: (nodeName: string, readiness: 'Not a target' | 'Ready' | RegExp) =>
       this.page
         .getByRole('row')
         .filter({ has: this.page.getByRole('cell', { exact: true, name: nodeName }) })
@@ -30,8 +29,6 @@ export default class OperationsInstallPage extends BasePage {
         .filter({ has: this.page.getByRole('rowheader', { exact: true, name: setting }) })
         .getByRole('cell', { exact: true, name: value }),
     selectionBlocker: (blocker: string) => this.elements.cannotConfigure.getByText(blocker, { exact: true }),
-    startErrorNode: (nodeName: string) =>
-      this.elements.startError.getByRole('link', { exact: true, name: nodeName }),
     title: (nodeName: string) =>
       this.page.getByRole('heading', { exact: true, level: 1, name: `Install MongoDB on ${nodeName}` }),
   };
@@ -47,19 +44,25 @@ export default class OperationsInstallPage extends BasePage {
   };
   elements = {
     cannotConfigure: this.page.getByRole('alert').filter({ hasText: 'Cannot configure yet' }),
+    diskSpaceBlocker: this.page.getByRole('listitem').filter({ hasText: /^Free space at the data path on / }),
     diskSpaceWarning: this.page
       .getByRole('alert')
       .filter({ hasText: /needs at least \d+ GiB free at the data path/ }),
+    distributionsMismatch: this.page
+      .getByRole('alert')
+      .filter({ hasText: 'The selected nodes run different Linux distributions' }),
     noNodesSelected: this.page
       .getByRole('alert')
       .filter({ hasText: 'No nodes selected. Pick the nodes to install on from the Nodes page.' }),
     readOnlyNotice: this.page.getByTestId('read-only-notice'),
-    startError: this.page.getByRole('alert').filter({ hasText: 'Could not start the install:' }),
   };
   inputs = {
     adminPassword: this.page.getByLabel(/^Password/),
     adminPasswordConfirmation: this.page.getByLabel(/^Confirm password/),
     adminUsername: this.page.getByRole('textbox', { exact: true, name: 'Administrator username' }),
+    cluster: this.page.getByRole('combobox', { exact: true, name: 'Cluster' }),
+    dataPath: this.page.getByRole('textbox', { exact: true, name: 'Data path' }),
+    environment: this.page.getByRole('combobox', { exact: true, name: 'Environment' }),
     generatedPassword: this.page
       .getByRole('dialog', { name: 'Save the administrator password' })
       .getByLabel('Password', { exact: true }),
@@ -72,6 +75,8 @@ export default class OperationsInstallPage extends BasePage {
   };
   messages = {};
 
+  readonly nameInUse = (replicaSetName: string, serviceNames: string) =>
+    `Replica set name ${replicaSetName} is already used in this environment and cluster by the MongoDB service(s) ${serviceNames}. Choose another name.`;
   readonly selectionUrl = (...nodeIds: string[]) => `${this.url}?nodes=${nodeIds.join(',')}`;
 
   install = async (replicaSetName: string, port?: number) =>
@@ -90,9 +95,11 @@ export default class OperationsInstallPage extends BasePage {
 
   open = async (...nodeIds: string[]) =>
     await pmmTest.step('Open the install wizard on its Configure step', async () => {
-      await this.page.goto(this.selectionUrl(...nodeIds));
+      await this.openOnNodes(nodeIds);
       await this.buttons.configure.click();
     });
+
+  openOnNodes = async (nodeIds: string[]) => await this.page.goto(this.selectionUrl(...nodeIds));
 
   startInstall = async (replicaSetName: string, port?: number) => {
     await this.inputs.replicaSetName.fill(replicaSetName);
