@@ -51,8 +51,15 @@ export interface OperationsFaultNode extends OperationsNode {
 }
 
 export interface OperationsInstallNode {
+  container: string;
   nodeId: string;
   nodeName: string;
+}
+
+export interface OperationsInstallShape {
+  members: number;
+  os?: string;
+  port: number;
 }
 
 export interface OperationsEnv {
