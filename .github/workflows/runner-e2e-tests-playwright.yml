@@ -430,6 +430,13 @@ jobs:
               grep -iE "nomad" /var/log/pmm-agent.log | grep -viE "password|token|secret|BEGIN|key" | tail -n 120 | cut -c1-400' || true
             echo "::endgroup::"
           done
+          for node in $(docker ps --format '{{.Names}}' --filter name=operations-rocky --filter name=operations-ubuntu); do
+            echo "::group::${node}"
+            docker exec "${node}" sh -c 'date -u; df -h / /var/lib/mongo 2>/dev/null | tail -n 2; ps -eo pid,etime,args | grep -E "[m]ongod|[d]nf|[a]pt|[r]pm |[p]ython" | cut -c1-200
+              systemctl --no-pager status "mongod*" 2>&1 | tail -n 15; ls -la /var/log/mongo* 2>/dev/null; tail -n 40 /var/log/mongo*/*.log 2>/dev/null | cut -c1-300
+              grep -iE "Task event|exit code|error" /var/log/pmm-agent.log | grep -viE "password|token|secret|BEGIN|key" | tail -n 60 | cut -c1-400' || true
+            echo "::endgroup::"
+          done
 
       - name: Download logs
         if: ${{ steps.select_tests.outputs.has_tests == 'true' && always() }}
