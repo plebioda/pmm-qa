@@ -420,6 +420,17 @@ jobs:
           # so it has to split into separate arguments.
           npx playwright test --grep "${{ env.PMM_TEST_FLAG }}" $(cat test-files.txt)
 
+      - name: Show the MongoDB nodes' Nomad agents (diagnostic, not for merge)
+        if: always()
+        continue-on-error: true
+        run: |
+          for node in rs101 rs102 rs103 $(docker ps --format '{{.Names}}' --filter name=client_container); do
+            echo "::group::${node}"
+            docker exec "${node}" sh -c 'date -u; ps -eo pid,etime,args | grep -E "[n]omad|[p]mm-agent" | cut -c1-200
+              grep -iE "nomad" /var/log/pmm-agent.log | grep -viE "password|token|secret|BEGIN|key" | tail -n 120 | cut -c1-400' || true
+            echo "::endgroup::"
+          done
+
       - name: Download logs
         if: ${{ steps.select_tests.outputs.has_tests == 'true' && always() }}
         working-directory: pmm-qa/e2e_tests
