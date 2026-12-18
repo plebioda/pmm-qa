@@ -295,6 +295,67 @@ jobs:
           chmod 777 /tmp/backup_data || true
           ./pmm-framework/pmm-framework --parallel --pmm-server-password=${{ env.ADMIN_PASSWORD }} ${{ env.WIZARD_ARGS }}
 
+      # PMM Extensions pulls PMM's inventory every 15 minutes: until then the nodes just registered are not in Operations.
+      # Inline rather than a script: scripts come from the pmm-qa ref under test, which may predate one.
+      - name: Bring the new nodes into Operations for MongoDB
+        if: ${{ steps.select_tests.outputs.has_tests == 'true' && env.ENABLE_MONGODB_OPERATIONS == 'true' }}
+        run: |
+          # PMM Extensions takes neither a password nor a session for its inventory sync, only a service account token.
+          sa_id=$(curl -sS --max-time 30 --fail-with-body --user "admin:${ADMIN_PASSWORD}" -H 'Content-Type: application/json' \
+            -d '{"name": "ci-operations-inventory", "role": "Admin"}' http://127.0.0.1/graph/api/serviceaccounts | jq -er .id)
+          trap 'curl -sS --max-time 30 --user "admin:${ADMIN_PASSWORD}" -X DELETE "http://127.0.0.1/graph/api/serviceaccounts/${sa_id}" >/dev/null || true' EXIT
+          token=$(curl -sS --max-time 30 --fail-with-body --user "admin:${ADMIN_PASSWORD}" -H 'Content-Type: application/json' \
+            -d '{"name": "ci-operations-inventory"}' "http://127.0.0.1/graph/api/serviceaccounts/${sa_id}/tokens" | jq -er .key)
+          api() { curl -sS --max-time 30 --fail-with-body -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' "$@"; }
+          fail() {
+            local answer=${response:-none}
+            answer=${answer//$'\n'/ }
+            echo "::error::$1 The last answer: ${answer:0:2000}"
+            docker logs --tail 100 pmm-extensions
+            exit 1
+          }
+
+          syncer=app.extensions.sync.syncers.pmm.PMMSyncer
+          since=$(date -u +%FT%T)
+          deadline=$((SECONDS + 300))
+          response=
+          status=
+          until [[ $status == success ]]; do
+            if [[ $status == failed ]] || ((SECONDS >= deadline)); then
+              fail "PMM Extensions did not pull PMM's inventory (last status: ${status:-none})."
+            fi
+            # A pull already running, such as the scheduled one, drops the request.
+            [[ -n $status ]] || api -X POST -d "{\"syncer\": \"${syncer}\"}" http://127.0.0.1/extensions/api/apps/inventory/sync/ || true
+            sleep 10
+            response=$(api http://127.0.0.1/extensions/api/apps/inventory/sync/status/) || true
+            status=$(jq -r --arg syncer "$syncer" --arg since "$since" \
+              '[(.last_runs // [])[] | select(.syncer == $syncer and .started_at[:19] >= $since)] | first | .status // ""' <<<"$response") || status=
+          done
+          echo "PMM Extensions pulled PMM's inventory."
+
+          # A sweep stores the hosts that a scan of one node looks up. PMM refuses one while another runs.
+          deadline=$((SECONDS + 300))
+          until response=$(api -X POST -d '{"node_ids": []}' 'http://127.0.0.1/v1/om/inventory/runs:trigger') &&
+            run_id=$(jq -er .run_id <<<"$response"); do
+            if ((SECONDS >= deadline)); then
+              fail 'PMM did not start a sweep in 5 minutes.'
+            fi
+            sleep 15
+          done
+          deadline=$((SECONDS + 600))
+          until response=$(api "http://127.0.0.1/v1/om/inventory/runs/${run_id}") &&
+            status=$(jq -er '.run.status | select(. != "RUN_STATUS_RUNNING")' <<<"$response"); do
+            if ((SECONDS >= deadline)); then
+              fail "Sweep ${run_id} did not finish in 10 minutes."
+            fi
+            sleep 10
+          done
+          if [[ $status == RUN_STATUS_SUCCESS ]]; then
+            echo "Sweep ${run_id}: ${status}"
+          else
+            echo "::warning::Sweep ${run_id} ended ${status}; the Operations pages show which nodes did not answer"
+          fi
+
       - name: Collect pmm-framework setup logs
         id: framework_logs
         if: ${{ failure() || cancelled() }}
