@@ -418,7 +418,7 @@ jobs:
           # shellcheck disable=SC2046
           # test-files.txt is a newline-separated list of test files,
           # so it has to split into separate arguments.
-          npx playwright test --grep "${{ env.PMM_TEST_FLAG }}" $(cat test-files.txt)
+          npx playwright test --retries=0 --grep "${{ env.PMM_TEST_FLAG }}" $(cat test-files.txt)
 
       - name: Show the MongoDB nodes' Nomad agents (diagnostic, not for merge)
         if: always()
