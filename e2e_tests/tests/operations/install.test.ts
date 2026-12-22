@@ -20,6 +20,7 @@ for (const [fault, expected] of Object.entries(operationsInstallFaults)) {
     async ({
       operationsAutomationsPage,
       operationsFaultNodes,
+      operationsHelper,
       operationsInstallPage,
       operationsNodesPage,
       page,
@@ -44,6 +45,30 @@ for (const [fault, expected] of Object.entries(operationsInstallFaults)) {
         await expect(
           operationsAutomationsPage.builders.failedStep(replicaSetName, expected.failsAt, expected.error),
         ).toBeVisible();
+      });
+
+      await pmmTest.step(
+        'Verify the steps left no script or temporary file behind, each script with a name and checksum of its own',
+        async () => {
+          const traces = await operationsHelper.stepTraces(replicaSetName, [nodeName]);
+
+          expect(traces.nodesWithoutSteps, 'nodes the install ran no step on').toEqual([]);
+          expect
+            .soft(traces.folders, 'what the allocation folder of each step kept')
+            .toEqual(traces.stepNodes.map((node) => `${node} args_file`));
+          expect.soft(traces.tempFiles, 'temporary files the steps left in /tmp').toEqual([]);
+          expect
+            .soft(
+              traces.names.filter((name) => !/_\d+\.sh$/.test(name)),
+              'step scripts not named after their attempt',
+            )
+            .toEqual([]);
+          expect.soft(traces.repeatedNames, 'step script names used twice').toEqual([]);
+          expect.soft(traces.repeatedChecksums, 'step script checksums used twice').toEqual([]);
+        },
+      );
+
+      await pmmTest.step('Verify the status of the install says why it rolled back', async () => {
         await operationsAutomationsPage.builders.installReason(replicaSetName, 'Rolled back').hover();
         await expect(operationsAutomationsPage.elements.tooltip).toContainText(expected.error);
       });
@@ -65,6 +90,7 @@ for (const [fault, expected] of Object.entries(operationsInstallFaults)) {
 pmmTest(
   'PMM-TXXXX - Verify aborting an install rolls back what it installed and frees the node @operations',
   async ({
+    operationsApi,
     operationsAutomationsPage,
     operationsHelper,
     operationsInstallPage,
@@ -85,6 +111,15 @@ pmmTest(
           operationsAutomationsPage.steps.installPackages,
         ),
       ).toBeVisible({ timeout: Timeouts.TWO_MINUTES });
+
+      const { run_id: runId } = await operationsApi.install(replicaSetName);
+
+      await expect
+        .poll(() => operationsHelper.installMarker(operationsInstallTarget.nodeName), {
+          message: 'the run id install_package writes on the node as it starts',
+          timeout: Timeouts.ONE_MINUTE,
+        })
+        .toEqual(runId);
       await operationsAutomationsPage.builders.abortButton(replicaSetName).click();
       await operationsAutomationsPage.buttons.confirmAbort.click();
     });
@@ -102,13 +137,34 @@ pmmTest(
           'Succeeded',
         ),
       ).toBeVisible();
+    });
+
+    await pmmTest.step(
+      'Verify the steps left no script or temporary file behind, each script with a name and checksum of its own',
+      async () => {
+        const traces = await operationsHelper.stepTraces(replicaSetName, [operationsInstallTarget.nodeName]);
+
+        expect(traces.nodesWithoutSteps, 'nodes the install ran no step on').toEqual([]);
+        expect
+          .soft(traces.folders, 'what the allocation folder of each step kept')
+          .toEqual(traces.stepNodes.map((node) => `${node} args_file`));
+        expect.soft(traces.tempFiles, 'temporary files the steps left in /tmp').toEqual([]);
+        expect
+          .soft(
+            traces.names.filter((name) => !/_\d+\.sh$/.test(name)),
+            'step scripts not named after their attempt',
+          )
+          .toEqual([]);
+        expect.soft(traces.repeatedNames, 'step script names used twice').toEqual([]);
+        expect.soft(traces.repeatedChecksums, 'step script checksums used twice').toEqual([]);
+      },
+    );
+
+    await pmmTest.step('Verify the node is as before the install and free to install on again', async () => {
       expect(
         operationsHelper.installFootprint(operationsInstallTarget.nodeName),
         "the node's Percona repositories, package count, mongod user and group, and MongoDB folders",
       ).toEqual(footprint);
-    });
-
-    await pmmTest.step('Verify the node is free to install on again', async () => {
       await page.goto(operationsNodesPage.url);
       await expect(
         operationsNodesPage.builders.nodeText(
@@ -379,9 +435,6 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
         pmmTest.setTimeout(Timeouts.THIRTY_MINUTES);
 
         const replicaSetType = operationsFleetPage.clusterTypeLabels.replicaset;
-        const stepScripts = operationsInstallTargets.map(({ nodeName }) =>
-          operationsHelper.stepScripts(nodeName),
-        );
         const memberHosts = operationsInstallTargets.map(({ nodeName }) => `${nodeName}:${port}`);
         let memberStates: Record<string, string> = {};
 
@@ -398,24 +451,45 @@ for (const [shape, installShape] of Object.entries(operationsInstallShapes)) {
             timeout: Timeouts.TEN_MINUTES,
           });
           await expect(operationsAutomationsPage.builders.installedSummary(replicaSetName)).toBeVisible();
-          await operationsAutomationsPage.builders.stepDetailsButton(replicaSetName).click();
-          await expect(
-            operationsAutomationsPage.builders.installStep(
-              replicaSetName,
-              operationsAutomationsPage.steps.formReplicaSet,
-              'Succeeded',
-            ),
-          ).toHaveCount(members);
         });
 
-        await pmmTest.step('Verify the install left no step script on its nodes', async () => {
-          for (const [index, { nodeName }] of operationsInstallTargets.entries()) {
-            expect(
-              operationsHelper.stepScripts(nodeName),
-              `step scripts left on ${nodeName}`,
-            ).toBeLessThanOrEqual(stepScripts[index]);
-          }
-        });
+        await pmmTest.step(
+          'Verify the steps left no script or temporary file behind, each script with a name and checksum of its own',
+          async () => {
+            const traces = await operationsHelper.stepTraces(
+              replicaSetName,
+              operationsInstallTargets.map(({ nodeName }) => nodeName),
+            );
+
+            expect(traces.nodesWithoutSteps, 'nodes the install ran no step on').toEqual([]);
+            expect
+              .soft(traces.folders, 'what the allocation folder of each step kept')
+              .toEqual(traces.stepNodes.map((node) => `${node} args_file`));
+            expect.soft(traces.tempFiles, 'temporary files the steps left in /tmp').toEqual([]);
+            expect
+              .soft(
+                traces.names.filter((name) => !/_\d+\.sh$/.test(name)),
+                'step scripts not named after their attempt',
+              )
+              .toEqual([]);
+            expect.soft(traces.repeatedNames, 'step script names used twice').toEqual([]);
+            expect.soft(traces.repeatedChecksums, 'step script checksums used twice').toEqual([]);
+          },
+        );
+
+        await pmmTest.step(
+          'Verify one step forms the replica set and creates its users on each member',
+          async () => {
+            await operationsAutomationsPage.builders.stepDetailsButton(replicaSetName).click();
+            await expect(
+              operationsAutomationsPage.builders.installStep(
+                replicaSetName,
+                operationsAutomationsPage.steps.formReplicaSet,
+                'Succeeded',
+              ),
+            ).toHaveCount(members);
+          },
+        );
 
         await pmmTest.step('Verify PMM monitors every member on the install port', async () => {
           await expect
