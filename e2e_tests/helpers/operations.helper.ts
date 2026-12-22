@@ -29,12 +29,16 @@ const installFootprintScript = [
   'ls -d /var/lib/mongo /var/log/mongo /var/log/mongodb 2>/dev/null',
   'true',
 ].join('; ');
-// Each install step runs as run-script/local/script in a Nomad allocation under pmm-agent's Nomad data_dir.
-const stepScriptsScript = [
-  'dir=$(grep -h data_dir /usr/local/percona/pmm/tmp/nomad_agent/*/nomadConfig | head -1 | cut -d\\" -f2)',
-  '[ -d "$dir/alloc" ] || exit 1',
-  'find "$dir/alloc" -path "*/run-script/local/script" -type f 2>/dev/null | wc -l',
-].join('; ');
+// Since a time: what the run-script task of each Nomad allocation kept, skipping scans (they prepare a Python
+// environment), then the temporary files in /tmp.
+const stepTracesScript = (since: number) =>
+  [
+    'dir=$(grep -h data_dir /usr/local/percona/pmm/tmp/nomad_agent/*/nomadConfig | head -1 | cut -d\\" -f2)',
+    '[ -d "$dir/alloc" ] || exit 1',
+    `for a in $(find "$dir/alloc" -mindepth 1 -maxdepth 1 -type d -newermt @${since}); do [ -d $a/prepare-env ] || echo folder $(cd $a/run-script/local 2>/dev/null && ls -d args_file script 2>/dev/null); done`,
+    `find /tmp -maxdepth 1 -name "tmp.*" -newermt @${since} -printf "temp %p\\n"`,
+  ].join('; ');
+const repeated = (values: string[]) => values.filter((value, index) => values.indexOf(value) !== index);
 
 export default class OperationsHelper {
   constructor(
@@ -47,6 +51,10 @@ export default class OperationsHelper {
     this.cliHelper.execSilent(`docker exec ${nodeName} sh -c '${installFootprintScript}'`).assertSuccess()
       .stdout;
 
+  // The run id install_package writes as it starts, or nothing before then.
+  installMarker = (nodeName: string) =>
+    this.cliHelper.execSilent(`docker exec ${nodeName} cat /etc/mongod.om-bootstrap`).stdout.trim();
+
   removeInstall = (nodeName: string) =>
     this.cliHelper.execSilent(`docker exec ${nodeName} sh -c '${removeInstallScript}'`).assertSuccess();
 
@@ -58,9 +66,38 @@ export default class OperationsHelper {
     return await this.operationsApi.forgetServices(targets.map(({ nodeId }) => nodeId));
   };
 
-  stepScripts = (nodeName: string) =>
-    Number(
-      this.cliHelper.execSilent(`docker exec ${nodeName} sh -c '${stepScriptsScript}'`).assertSuccess()
-        .stdout,
+  // What an install run's steps left on its nodes since the run started, and the name and checksum of each script.
+  stepTraces = async (replicaSetName: string, nodeNames: string[]) => {
+    const run = await this.operationsApi.install(replicaSetName);
+    const since = Math.floor(Date.parse(run.started_at) / 1_000);
+    const scripts = await this.operationsApi.stepScripts(run.run_id);
+    const names = scripts.map(({ name }) => name);
+    const stepNodes = scripts.flatMap(({ nodeName }) => nodeName ?? []).sort();
+    const traces = nodeNames.flatMap((nodeName) =>
+      this.cliHelper
+        .execSilent(`docker exec ${nodeName} sh -c '${stepTracesScript(since)}'`)
+        .assertSuccess()
+        .getStdOutLines()
+        .map((line) => {
+          const [kind, ...kept] = line.split(' ');
+
+          return { kind, trace: [nodeName, ...kept].join(' ') };
+        }),
     );
+    const tracesOf = (kind: string) =>
+      traces
+        .filter((trace) => trace.kind === kind)
+        .map(({ trace }) => trace)
+        .sort();
+
+    return {
+      folders: tracesOf('folder'),
+      names,
+      nodesWithoutSteps: nodeNames.filter((nodeName) => !stepNodes.includes(nodeName)),
+      repeatedChecksums: repeated(scripts.flatMap(({ checksum }) => checksum ?? [])),
+      repeatedNames: repeated(names),
+      stepNodes,
+      tempFiles: tracesOf('temp'),
+    };
+  };
 }
