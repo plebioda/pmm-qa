@@ -2,7 +2,12 @@ import { APIRequestContext, expect } from '@playwright/test';
 import apiEndpoints from '@helpers/apiEndpoints';
 import { Timeouts } from '@helpers/timeouts';
 import { GetNode, GetService, ServiceType } from '@interfaces/inventory';
-import { OperationsCluster, OperationsMemberRole, OperationsStack } from '@interfaces/operations';
+import {
+  OperationsCluster,
+  OperationsMemberRole,
+  OperationsPbmCluster,
+  OperationsStack,
+} from '@interfaces/operations';
 import { PrometheusSample } from '@interfaces/prometheus';
 
 interface BootstrapRun {
@@ -22,10 +27,50 @@ interface InventorySetting {
 interface InventoryHost {
   automation_eligible: boolean;
   executor_host?: string | null;
+  name: string;
   node_id: string;
   observed?: { os_id?: string };
+  pmm_agent_connected?: boolean;
   services?: { service_id: string }[];
   unregistered_mongods?: { port?: number }[];
+}
+
+interface ClusterCall {
+  message: string;
+  operationId: string;
+  status: number;
+}
+
+interface Operation {
+  cluster_id?: string | null;
+  created_at: string;
+  error_code?: string;
+  id: string;
+  kind: string;
+  status: string;
+  version: number;
+}
+
+interface OperationStep {
+  status: string;
+  step: string;
+  target_id: string;
+}
+
+interface PbmSummary {
+  backup_owner?: string;
+  cluster_id: string;
+  installed_by_operations?: boolean;
+  members?:
+    | {
+        connection_form?: string | null;
+        host: string;
+        installed: boolean;
+        member_id: string;
+        unit_active?: string;
+      }[]
+    | null;
+  state: string;
 }
 
 interface TopologyService {
@@ -35,14 +80,24 @@ interface TopologyService {
 }
 
 interface TopologyCluster {
+  id: string;
+  managed?: boolean;
   name: string;
+  om_cluster_id?: string | null;
   services?: TopologyService[];
   type?: string;
 }
 
+type ClusterAction = 'installPbm' | 'release' | 'uninstall' | 'uninstallPbm';
+type OperationAction = 'abandon' | 'cancel' | 'confirm' | 'resume';
+
 export const operationsNodeLabels = { fault: 'operations_e2e_fault', installTarget: 'operations_e2e_target' };
 
 const pmmInventorySyncer = 'app.extensions.sync.syncers.pmm.PMMSyncer';
+const closedOperationStatuses = new Set(['abandoned', 'cancelled', 'external', 'rolled_back', 'succeeded']);
+const pendingOperationStatuses = new Set(['awaiting_confirmation', 'checking', 'queued', 'verify_pending']);
+const pbmKinds = new Set(['pbm.install', 'pbm.uninstall']);
+const clusterTeardownKinds = new Set(['release', 'uninstall']);
 const clusterKinds: Record<string, OperationsCluster['kind']> = {
   CLUSTER_TYPE_REPLICA_SET: 'replicaset',
   CLUSTER_TYPE_SHARDED: 'sharded',
@@ -114,6 +169,24 @@ export default class OperationsApi {
     ) as Record<keyof typeof calls, number>;
   };
 
+  adminOnlyPbmCallStatuses = async () => {
+    const { clusters } = apiEndpoints.operations;
+
+    return {
+      'install PBM': (await this.request.post(`${clusters}/absent:installPbm`, { data: {} })).status(),
+      'uninstall PBM': (await this.request.post(`${clusters}/absent:uninstallPbm`, { data: {} })).status(),
+    };
+  };
+
+  clusterCall = async (clusterId: string, action: ClusterAction): Promise<ClusterCall> => {
+    const response = await this.request.post(`${apiEndpoints.operations.clusters}/${clusterId}:${action}`, {
+      data: {},
+    });
+    const body = (await response.json()) as { message?: string; operation_id?: string };
+
+    return { message: body.message ?? '', operationId: body.operation_id ?? '', status: response.status() };
+  };
+
   // PMM Extensions keeps a removed service until two of its pulls of PMM's inventory miss it, so each try asks for one.
   forgetServices = async (nodeIds: string[], inventoryToken: string) => {
     let hosts = await Promise.all(nodeIds.map(async (nodeId) => await this.getHost(nodeId)));
@@ -175,6 +248,14 @@ export default class OperationsApi {
     return setting as InventorySetting;
   };
 
+  installPbm = async (clusterId: string) => {
+    const call = await this.clusterCall(clusterId, 'installPbm');
+
+    expect(call.status, `installing PBM on ${clusterId}: ${call.message}`).toEqual(200);
+
+    return call.operationId;
+  };
+
   installs = async (replicaSetPrefix: string) => {
     const response = await this.request.get(apiEndpoints.operations.bootstrapRuns, {
       params: { limit: 100 },
@@ -185,6 +266,108 @@ export default class OperationsApi {
     const { runs = [] } = (await response.json()) as { runs?: BootstrapRun[] };
 
     return runs.filter((run) => run.replica_set_name.startsWith(replicaSetPrefix));
+  };
+
+  latestOperation = async (clusterId: string, kind: string) => {
+    const [latest] = (await this.operations(clusterId))
+      .filter((operation) => operation.kind === kind)
+      .toSorted((a, b) => b.created_at.localeCompare(a.created_at));
+
+    expect(latest, `a ${kind} operation on cluster ${clusterId}`).toBeDefined();
+
+    return latest;
+  };
+
+  // Replica sets on nodes labelled for installs only, members in the order PMM runs their steps (member id).
+  managedReplicaSets = async ({ clusters, installTargets }: OperationsStack) => {
+    const { hosts = [] } = await this.getJson<{ hosts?: InventoryHost[] }>(apiEndpoints.operations.hosts);
+    const { summaries = [] } = await this.getJson<{ summaries?: PbmSummary[] }>(
+      apiEndpoints.operations.pbmSummaries,
+    );
+    const operations = await this.operations();
+    const labelled = new Set(installTargets.map(({ nodeId }) => nodeId));
+
+    return (await this.stackReplicaSets(clusters))
+      .filter(
+        ({ cluster, seen }) =>
+          seen.managed && seen.om_cluster_id && cluster.members.every(({ nodeId }) => labelled.has(nodeId)),
+      )
+      .map(({ cluster, seen }) => {
+        const clusterId = String(seen.om_cluster_id);
+        const summary = summaries.find((candidate) => candidate.cluster_id === clusterId);
+        const memberHosts = hosts.filter((host) =>
+          cluster.members.some(({ nodeId }) => nodeId === host.node_id),
+        );
+        const pbmCluster: OperationsPbmCluster = {
+          clusterId,
+          members: (summary?.members ?? [])
+            .map((member) => ({
+              container: memberHosts.find((host) => host.name === member.host)?.executor_host ?? null,
+              host: member.host,
+              memberId: member.member_id,
+            }))
+            .toSorted((a, b) => a.memberId.localeCompare(b.memberId)),
+          name: cluster.name,
+          os: [...new Set(memberHosts.map((host) => host.observed?.os_id ?? null))].join(' ') || null,
+        };
+
+        return {
+          cluster: pbmCluster,
+          free:
+            summary?.state === 'not_installed' &&
+            !summary.backup_owner &&
+            !summary.installed_by_operations &&
+            !operations.some(
+              (operation) =>
+                operation.cluster_id === clusterId && !closedOperationStatuses.has(operation.status),
+            ),
+        };
+      });
+  };
+
+  monitoredReplicaSets = async ({ clusters }: OperationsStack) =>
+    (await this.stackReplicaSets(clusters)).filter(({ seen }) => !seen.managed).map(({ cluster }) => cluster);
+
+  operation = async (operationId: string) =>
+    await this.getJson<{ operation: Operation; steps?: OperationStep[] }>(
+      `${apiEndpoints.operations.operations}/${operationId}`,
+    );
+
+  operationAction = async ({ id, version }: Operation, action: OperationAction) => {
+    const response = await this.request.post(`${apiEndpoints.operations.operations}/${id}:${action}`, {
+      data: { version },
+    });
+
+    expect(response.status(), `${action} operation ${id}: ${await response.text()}`).toEqual(200);
+  };
+
+  operations = async (clusterId?: string) => {
+    const { operations = [] } = await this.getJson<{ operations?: Operation[] }>(
+      apiEndpoints.operations.operations,
+    );
+
+    return operations.filter((operation) => !clusterId || operation.cluster_id === clusterId);
+  };
+
+  pbmMembers = async (clusterId: string) =>
+    ((await this.pbmSummary(clusterId)).members ?? [])
+      .toSorted((a, b) => a.member_id.localeCompare(b.member_id))
+      .map((member) => ({
+        connectionForm: member.connection_form ?? null,
+        host: member.host,
+        installed: member.installed,
+        unit: member.unit_active ?? null,
+      }));
+
+  pbmSummary = async (clusterId: string) => {
+    const { summaries = [] } = await this.getJson<{ summaries?: PbmSummary[] }>(
+      apiEndpoints.operations.pbmSummaries,
+    );
+    const summary = summaries.find((candidate) => candidate.cluster_id === clusterId);
+
+    expect(summary, `the backup summary of cluster ${clusterId}`).toBeDefined();
+
+    return summary as PbmSummary;
   };
 
   rescanHosts = async (nodeIds: string[]) => {
@@ -213,6 +396,48 @@ export default class OperationsApi {
   runningInstalls = async (replicaSetPrefix: string) =>
     (await this.installs(replicaSetPrefix)).filter((run) => run.status === 'running');
 
+  // Cancels a release or cluster uninstall, never confirms one.
+  settleCluster = async (clusterId: string) => {
+    await expect(async () => {
+      for (const operation of (await this.operations(clusterId)).filter(
+        ({ status }) => !closedOperationStatuses.has(status),
+      )) {
+        if (clusterTeardownKinds.has(operation.kind) && pendingOperationStatuses.has(operation.status)) {
+          await this.operationAction(operation, 'cancel');
+        }
+        if (pbmKinds.has(operation.kind) && operation.status === 'failed') {
+          await this.operationAction(operation, 'abandon');
+        }
+        if (operation.kind === 'pbm.uninstall' && operation.status === 'awaiting_confirmation') {
+          await this.operationAction(operation, 'confirm');
+        }
+      }
+
+      expect(
+        (await this.operations(clusterId))
+          .filter(
+            ({ kind, status }) =>
+              !closedOperationStatuses.has(status) && (pbmKinds.has(kind) || clusterTeardownKinds.has(kind)),
+          )
+          .map(({ id, kind, status }) => `${kind} ${id} ${status}`),
+        `operations still open on cluster ${clusterId}`,
+      ).toEqual([]);
+    }).toPass({ intervals: [Timeouts.TEN_SECONDS], timeout: Timeouts.FIFTEEN_MINUTES });
+
+    if ((await this.pbmSummary(clusterId)).installed_by_operations) {
+      const call = await this.clusterCall(clusterId, 'uninstallPbm');
+
+      expect(call.status, `uninstalling PBM from ${clusterId}: ${call.message}`).toEqual(200);
+      await this.operationAction(
+        await this.waitForOperation(call.operationId, ['awaiting_confirmation'], Timeouts.FIVE_MINUTES),
+        'confirm',
+      );
+      await this.waitForOperation(call.operationId, ['succeeded'], Timeouts.TEN_MINUTES);
+    }
+
+    return await this.waitForPbmState(clusterId, 'not_installed', '');
+  };
+
   // The clusters PMM's inventory names, without the fault nodes' own. A member's state and endpoint are what
   // its replica set reports (mongodb_members_self), not what Fleet renders, falling back to the topology's state.
   stack = async (
@@ -227,18 +452,12 @@ export default class OperationsApi {
 
     // pmm-managed rebuilds the topology every 30 seconds, so a service added just now is not in it yet.
     await expect(async () => {
-      const { environments = [] } = await this.getJson<{ environments?: { clusters?: TopologyCluster[] }[] }>(
-        apiEndpoints.operations.topology,
-      );
-
       topology = new Map(
-        environments
-          .flatMap((environment) => environment.clusters ?? [])
-          .flatMap((cluster) =>
-            (cluster.services ?? []).map(
-              (service) => [String(service.service_id), { cluster, service }] as const,
-            ),
+        (await this.topologyClusters()).flatMap((cluster) =>
+          (cluster.services ?? []).map(
+            (service) => [String(service.service_id), { cluster, service }] as const,
           ),
+        ),
       );
       expect(
         mongodb.filter((service) => !topology.has(service.service_id)).map((service) => service.service_name),
@@ -298,6 +517,34 @@ export default class OperationsApi {
     return { clusters, faultNodes, installTargets };
   };
 
+  // Each replica set of the stack with the topology cluster that lists its first member.
+  stackReplicaSets = async (clusters: OperationsCluster[]) => {
+    const topology = await this.topologyClusters();
+
+    return clusters
+      .filter(({ kind }) => kind === 'replicaset')
+      .flatMap((cluster) => {
+        const seen = topology.find((candidate) =>
+          candidate.services?.some(({ service_id }) => service_id === cluster.members[0]?.serviceId),
+        );
+
+        return seen ? [{ cluster, seen }] : [];
+      });
+  };
+
+  stepStatuses = async (operationId: string, step: string) =>
+    ((await this.operation(operationId)).steps ?? [])
+      .filter((candidate) => candidate.step === step)
+      .map(({ status }) => status);
+
+  topologyClusters = async () => {
+    const { environments = [] } = await this.getJson<{ environments?: { clusters?: TopologyCluster[] }[] }>(
+      apiEndpoints.operations.topology,
+    );
+
+    return environments.flatMap((environment) => environment.clusters ?? []);
+  };
+
   triggerScan = async (nodeIds: string[]) => {
     let scanId = '';
 
@@ -321,6 +568,53 @@ export default class OperationsApi {
         ),
       ),
     );
+
+  waitForAgentConnected = async (host: string, connected: boolean) => {
+    await expect(async () => {
+      const { hosts = [] } = await this.getJson<{ hosts?: InventoryHost[] }>(apiEndpoints.operations.hosts);
+
+      expect(
+        hosts.find((candidate) => candidate.name === host)?.pmm_agent_connected ?? false,
+        `PMM sees the pmm-agent on ${host} connected`,
+      ).toBe(connected);
+    }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.FIVE_MINUTES });
+  };
+
+  // An operation that settles anywhere else than the statuses awaited fails the wait at once.
+  waitForOperation = async (operationId: string, statuses: string[], timeout: number) => {
+    let operation = (await this.operation(operationId)).operation;
+
+    await expect(async () => {
+      operation = (await this.operation(operationId)).operation;
+      expect(
+        statuses.includes(operation.status) ||
+          closedOperationStatuses.has(operation.status) ||
+          operation.status === 'failed',
+        `operation ${operationId} is ${operation.status}`,
+      ).toBe(true);
+    }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout });
+    expect(
+      statuses,
+      `operation ${operationId} ended ${operation.status} ${operation.error_code ?? ''}`,
+    ).toContain(operation.status);
+
+    return operation;
+  };
+
+  // pmm-managed's copy of the members' backup facts trails PMM Extensions' scans by up to about 40 seconds.
+  waitForPbmState = async (clusterId: string, state: string, backupOwner: string) => {
+    let summary = await this.pbmSummary(clusterId);
+
+    await expect(async () => {
+      summary = await this.pbmSummary(clusterId);
+      expect(
+        { backupOwner: summary.backup_owner ?? '', state: summary.state },
+        `the backup summary of cluster ${clusterId}`,
+      ).toEqual({ backupOwner, state });
+    }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.FIVE_MINUTES });
+
+    return summary;
+  };
 
   waitForScan = async (scanId: string) => {
     await expect(async () => {

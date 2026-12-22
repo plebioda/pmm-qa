@@ -6,6 +6,8 @@ export default class OperationsNodesPage extends BasePage {
   readonly adminRoleRequired = 'Admin role required';
   readonly noDatabase = 'No database';
   builders = {
+    clusterAction: (action: 'Stop managing' | 'Uninstall', clusterName: string) =>
+      this.page.getByRole('menuitem', { exact: true, name: `${action} ${clusterName}` }),
     expandButton: (nodeName: string) =>
       this.builders.nodeRow(nodeName).getByRole('button', { exact: true, name: 'Expand' }),
     failingFilter: (count: number) =>

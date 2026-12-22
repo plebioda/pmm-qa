@@ -80,9 +80,12 @@ const apiEndpoints = {
   },
   operations: {
     bootstrapRuns: '/v1/om/inventory/bootstrap-runs',
+    clusters: '/v1/om/clusters',
     config: '/v1/om/inventory/config',
     hosts: '/v1/om/inventory/hosts',
     inventorySync: '/extensions/api/apps/inventory/sync/',
+    operations: '/v1/om/operations',
+    pbmSummaries: '/v1/om/clusters/pbmSummaries',
     scans: '/v1/om/inventory/runs',
     services: '/v1/om/inventory/services',
     topology: '/v1/om/topology',

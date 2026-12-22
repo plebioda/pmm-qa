@@ -1,4 +1,4 @@
-import { test as base, expect } from '@playwright/test';
+import { test as base, expect, PlaywrightWorkerArgs } from '@playwright/test';
 import Dashboard from '@pages/dashboards/dashboards.page';
 import UrlHelper from '@helpers/url.helper';
 import GrafanaHelper from '@helpers/grafana.helper';
@@ -11,6 +11,7 @@ import AccessRolesPage from '@pages/accessRoles.page';
 import ArgoCdHelper from '@helpers/argocd.helper';
 import ClickHouseHelper from '@helpers/clickhouse.helper';
 import OperationsHelper from '@helpers/operations.helper';
+import OperationsBackupHelper from '@helpers/operationsBackup.helper';
 import Credentials from '@helpers/credentials.helper';
 import ExternalPostgresHelper from '@helpers/externalPostgres.helper';
 import GrafanaDatabaseHelper from '@helpers/grafanaDatabase.helper';
@@ -79,15 +80,30 @@ import OperationsInstallPage from '@pages/operations/install.page';
 import OperationsNodesPage from '@pages/operations/nodes.page';
 import OperationsSettingsPage from '@pages/operations/settings.page';
 import {
+  OperationsCluster,
   OperationsFaultNode,
   OperationsInstallShape,
   OperationsNode,
+  OperationsPbmCluster,
   OperationsStack,
 } from '@interfaces/operations';
 import { operationsNodeLabels } from '@api/operations.api';
 
 const emptyTargetsNeeded = (nodes: string) =>
   `Needs ${nodes} labelled ${operationsNodeLabels.installTarget}=install in PMM`;
+
+// Its own admin login: the page may be signed in as a Viewer, or not at all.
+const operationsAdminRequest = async (playwright: PlaywrightWorkerArgs['playwright'], baseURL?: string) => {
+  const request = await playwright.request.newContext({ baseURL, ignoreHTTPSErrors: true });
+  const login = await request.post('graph/login', {
+    data: { password: process.env.ADMIN_PASSWORD || 'admin', user: 'admin' },
+  });
+
+  expect(login.status(), 'the admin login for reading the Operations stack').toEqual(200);
+
+  return request;
+};
+
 const pmmTest = base.extend<{
   accessControlHelper: AccessControlHelper;
   accessRolesPage: AccessRolesPage;
@@ -147,6 +163,7 @@ const pmmTest = base.extend<{
   nodesPage: NodesPage;
   operationsApi: OperationsApi;
   operationsAutomationsPage: OperationsAutomationsPage;
+  operationsBackupHelper: OperationsBackupHelper;
   operationsFaultNodes: OperationsFaultNode[];
   operationsFleetPage: OperationsFleetPage;
   operationsHelper: OperationsHelper;
@@ -155,6 +172,10 @@ const pmmTest = base.extend<{
   operationsInstallTarget: OperationsNode;
   operationsInstallTargets: OperationsNode[];
   operationsMixedOsTargets: OperationsNode[];
+  operationsMonitoredCluster: OperationsCluster;
+  operationsPbmCluster: OperationsPbmCluster;
+  operationsPbmClusterOs: string | undefined;
+  operationsPbmContainerCluster: OperationsPbmCluster;
   operationsSpareTarget: OperationsNode;
   operationsStack: OperationsStack;
   operationsNodesPage: OperationsNodesPage;
@@ -312,6 +333,9 @@ const pmmTest = base.extend<{
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsAutomationsPage: async ({ operationsStack, page }, use) =>
     await use(new OperationsAutomationsPage(page)),
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
+  operationsBackupHelper: async ({ cliHelper, operationsStack }, use) =>
+    await use(new OperationsBackupHelper(cliHelper)),
   operationsFaultNodes: async ({ operationsStack }, use, testInfo) => {
     testInfo.skip(
       operationsStack.faultNodes.length === 0,
@@ -322,12 +346,16 @@ const pmmTest = base.extend<{
   },
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsFleetPage: async ({ operationsStack, page }, use) => await use(new OperationsFleetPage(page)),
-  operationsHelper: async ({ api, cliHelper, operationsApi, operationsInstallTargets }, use, testInfo) => {
+  operationsHelper: async (
+    { api, cliHelper, dockerHelper, operationsApi, operationsInstallTargets },
+    use,
+    testInfo,
+  ) => {
     const helper = new OperationsHelper(api, cliHelper, operationsApi);
 
     testInfo.skip(
       (await helper.containers(operationsInstallTargets)).some(
-        (container) => cliHelper.execSilent(`docker inspect --type container ${container}`).code !== 0,
+        (container) => !dockerHelper.isContainer(container),
       ),
       'Removes its installs with docker exec, so every install target must be a container on this host',
     );
@@ -369,8 +397,48 @@ const pmmTest = base.extend<{
     );
     await use(targets);
   },
+  operationsMonitoredCluster: async ({ baseURL, operationsStack, playwright }, use, testInfo) => {
+    await using request = await operationsAdminRequest(playwright, baseURL);
+    const [cluster] = await new OperationsApi(request).monitoredReplicaSets(operationsStack);
+
+    testInfo.skip(!cluster, 'Needs a replica set PMM monitors and Operations does not manage');
+    await use(cluster);
+  },
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsNodesPage: async ({ operationsStack, page }, use) => await use(new OperationsNodesPage(page)),
+  // A member's container is null unless it runs as a container on this host.
+  operationsPbmCluster: async (
+    { baseURL, dockerHelper, operationsPbmClusterOs, operationsStack, playwright },
+    use,
+    testInfo,
+  ) => {
+    await using request = await operationsAdminRequest(playwright, baseURL);
+    const free = (await new OperationsApi(request).managedReplicaSets(operationsStack)).find(
+      ({ cluster, free }) => free && (!operationsPbmClusterOs || cluster.os === operationsPbmClusterOs),
+    );
+
+    testInfo.skip(
+      !free,
+      emptyTargetsNeeded(
+        `a replica set Operations manages${operationsPbmClusterOs ? ` on ${operationsPbmClusterOs}` : ''}, without PBM and with no operation open, on nodes`,
+      ),
+    );
+    await use({
+      ...(free?.cluster as OperationsPbmCluster),
+      members: (free?.cluster.members ?? []).map((member) => ({
+        ...member,
+        container: member.container && dockerHelper.isContainer(member.container) ? member.container : null,
+      })),
+    });
+  },
+  operationsPbmClusterOs: [undefined, { option: true }],
+  operationsPbmContainerCluster: async ({ operationsPbmCluster }, use, testInfo) => {
+    testInfo.skip(
+      operationsPbmCluster.members.some(({ container }) => !container),
+      'Acts on the members with docker exec, so every member must be a container on this host',
+    );
+    await use(operationsPbmCluster);
+  },
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsSettingsPage: async ({ operationsStack, page }, use) =>
     await use(new OperationsSettingsPage(page)),
@@ -381,19 +449,12 @@ const pmmTest = base.extend<{
     testInfo.skip(!target, emptyTargetsNeeded('an empty node'));
     await use(target);
   },
-  // Its own admin login: the page may be signed in as a Viewer, or not at all.
   operationsStack: async ({ baseURL, playwright }, use, testInfo) => {
-    await using request = await playwright.request.newContext({ baseURL, ignoreHTTPSErrors: true });
+    await using request = await operationsAdminRequest(playwright, baseURL);
     const api = new Api(request);
     const { settings } = await api.settingsApi.getSettings();
 
     testInfo.skip(settings.om_enabled !== true, 'Needs Operations for MongoDB on in PMM');
-
-    const login = await request.post('graph/login', {
-      data: { password: process.env.ADMIN_PASSWORD || 'admin', user: 'admin' },
-    });
-
-    expect(login.status(), 'the admin login for reading the Operations stack').toEqual(200);
 
     const { services } = await api.inventoryApi.getServices();
     const nodes = await api.inventoryApi.getAllNodes();

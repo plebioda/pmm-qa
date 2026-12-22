@@ -54,3 +54,16 @@ export interface OperationsStack {
   faultNodes: OperationsFaultNode[];
   installTargets: OperationsInstallTarget[];
 }
+
+export interface OperationsPbmMember {
+  container: string | null;
+  host: string;
+  memberId: string;
+}
+
+export interface OperationsPbmCluster {
+  clusterId: string;
+  members: OperationsPbmMember[];
+  name: string;
+  os: string | null;
+}

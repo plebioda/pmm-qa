@@ -91,6 +91,16 @@ Editor user, sign in as each, and delete them again. The Settings test changes o
 switch test turns Operations off and on again in PMM's settings, and the node removal test removes one empty target's
 entry until a scan brings it back; each `afterEach` puts its change back through the API.
 
+`@backup` tests install Percona Backup for MongoDB (PBM) on a replica set Operations manages whose every member is on an
+install target, and skip without one that has no PBM and no open operation; `operationsPbmClusterOs` picks one by
+operating system. They install PBM through Operations (its package, the `om_pbm` database user and a pbm-agent unit on
+each member), uninstall it, and install it again; `afterEach` cancels any release or cluster uninstall a test left
+unconfirmed, abandons a failed PBM operation, and uninstalls PBM until the cluster reads as having none. The checks of
+each member's files and the test that stops a member's pmm-agent (and starts it again in `afterEach`) use
+`docker exec` on the members' containers, so they skip when a member is not a container on the runner's Docker host.
+The role checks create a Viewer and an Editor user and delete them again, and one test reads a replica set PMM monitors
+that Operations does not manage.
+
 PMM-T1482 (`@ia`) needs the `webhookd` container on the `pmm-qa` network beside PMM Server.
 It sits behind the `webhookd` compose profile, so a plain `docker compose up -d` skips it;
 start it by name from `e2e_tests/`: `docker compose up -d --no-deps webhookd`.
@@ -204,6 +214,7 @@ For test, page-object, fixture, and helper conventions, see [CONTRIBUTING.md](./
 - `@ami-ovf-pre-upgrade`
 - `@annotations`
 - `@aws`
+- `@backup`
 - `@bm-common`
 - `@bm-locations`
 - `@bm-mongo`
@@ -274,6 +285,7 @@ For test, page-object, fixture, and helper conventions, see [CONTRIBUTING.md](./
 - `@server-telemetry`
 - `@service-account`
 - `@settings`
+- `@slow`
 - `@ssl`
 - `@ssl-mongo`
 - `@ssl-mysql`

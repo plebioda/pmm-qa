@@ -1,21 +1,60 @@
 import BasePage from '@pages/base.page';
 import { tableDataRows } from '@helpers/tableLocators';
 
+export type PbmAction = 'Install PBM' | 'Resume PBM install' | 'Show PBM install' | 'Uninstall PBM';
+type PbmDialogButton = 'Close' | 'Install PBM' | 'Resume' | 'Uninstall PBM';
+
 export default class OperationsFleetPage extends BasePage {
   readonly url = 'pmm-ui/operations';
+  readonly backupStates = { noAgent: 'No agent', notConfigured: 'Not configured' };
   readonly clusterTypeLabels = { replicaset: 'Replica set', sharded: 'Sharded', standalone: 'Standalone' };
+  readonly managedLabel = 'Managed';
   readonly noReplicationLag =
     'Not applicable — only a secondary trails the primary, so a primary, a standalone, a router and a single-member set have no replication lag';
+  readonly notManagedBackup = 'Not managed — Operations reads backup state only for the clusters it manages';
+  readonly pbmDialogTitles = {
+    install: (clusterName: string) => `Install PBM on ${clusterName}`,
+    uninstall: (clusterName: string) => `Uninstall PBM from ${clusterName}`,
+  };
+  readonly pbmTexts = {
+    agentNotConnected: 'pmm-agent is not connected',
+    failedOn: (host: string, reason: string) => `Failed on ${host}: ${reason}`,
+    install: (clusterName: string) =>
+      `PMM installs Percona Backup for MongoDB on every data-bearing member of ${clusterName}: it creates the om_pbm database user with a password PMM generates, installs the release PMM ships, and starts pbm-agent on each member.`,
+    installed: (clusterName: string) =>
+      `Percona Backup for MongoDB is installed on ${clusterName} and every agent reports healthy.`,
+    installing: 'Installing Percona Backup for MongoDB…',
+    installNotFinished:
+      'The install did not finish. Resume to run it again, or abandon it and uninstall PBM to remove what it put on the members.',
+    installNotice:
+      "It runs as root through each member's pmm-agent and checks first that every agent can become root and that no member already runs a backup agent. MongoDB is not restarted.",
+    removed: (clusterName: string) => `Percona Backup for MongoDB is removed from ${clusterName}.`,
+    uninstall: (clusterName: string) =>
+      `This removes the Percona Backup for MongoDB that PMM installed on ${clusterName}: it stops pbm-agent and removes it, its connection file and the package from each member, then drops the om_pbm database user.`,
+    uninstallNotice: (clusterName: string) =>
+      `Without it, ${clusterName} cannot be backed up or restored until PBM is installed again. Backups already in storage are not deleted.`,
+  };
   readonly percentage = /^\d+\.\d%$/;
   readonly processLabels = { arbiter: 'Arbiter', mongod: 'mongod' };
   readonly replicationLag = /^\d+[dhms]( \d+[dhms])?$/;
   readonly statusLabels = { healthy: 'Healthy', up: 'Up' };
   builders = {
+    backupActionsButton: (clusterName: string) =>
+      this.page.getByRole('button', { exact: true, name: `Backup actions for ${clusterName}` }),
+    backupState: (clusterName: string) =>
+      this.builders.managedClusterRow(clusterName).getByTestId('om-pbm-state'),
     clusterCell: (clusterName: string, type: string, text: string) =>
       this.page
         .getByRole('row')
         .filter({ has: this.page.getByRole('cell', { exact: true, name: `${clusterName} ${type}` }) })
         .getByRole('cell', { exact: true, name: text }),
+    managedClusterRow: (clusterName: string) =>
+      this.page.getByRole('row').filter({
+        has: this.page.getByRole('cell', {
+          exact: true,
+          name: `${clusterName} ${this.clusterTypeLabels.replicaset} ${this.managedLabel}`,
+        }),
+      }),
     memberCell: (serviceName: string, text: RegExp | string) =>
       this.builders.memberRow(serviceName).getByRole('cell', { exact: true, name: text }),
     memberRow: (serviceName: string) =>
@@ -25,6 +64,16 @@ export default class OperationsFleetPage extends BasePage {
       }),
     memberText: (serviceName: string, text: string) =>
       this.builders.memberRow(serviceName).getByText(text, { exact: true }),
+    pbmAction: (action: PbmAction) =>
+      this.elements.backupMenu.getByRole('menuitem', { exact: true, name: action }),
+    pbmDialog: (title: string) => this.page.getByRole('dialog', { exact: true, name: title }),
+    pbmDialogAlert: (title: string) => this.builders.pbmDialog(title).getByRole('alert'),
+    pbmDialogButton: (title: string, name: PbmDialogButton) =>
+      this.builders.pbmDialog(title).getByRole('button', { exact: true, name }),
+    pbmDialogFailureCause: (title: string) =>
+      this.builders.pbmDialog(title).getByTestId('om-pbm-failure-cause'),
+    pbmDialogText: (title: string, text: string) =>
+      this.builders.pbmDialog(title).getByText(text, { exact: true }),
     serviceDetail: (serviceName: string, label: string) =>
       this.builders
         .serviceDetails(serviceName)
@@ -51,6 +100,8 @@ export default class OperationsFleetPage extends BasePage {
     showSearch: this.page.getByRole('button', { exact: true, name: 'Show/Hide search' }),
   };
   elements = {
+    backupMenu: this.page.getByRole('menu'),
+    backupMenuItems: this.page.getByRole('menu').getByRole('menuitem'),
     clusterRows: this.page.locator(tableDataRows),
     developerPreview: this.page.getByTestId('om-developer-preview'),
     navItem: this.page.getByTestId('navitem-om'),
@@ -62,5 +113,10 @@ export default class OperationsFleetPage extends BasePage {
   };
   messages = {
     fleetUpdated: this.page.getByText('Fleet updated', { exact: true }),
+  };
+
+  openPbmAction = async (clusterName: string, action: PbmAction) => {
+    await this.builders.backupActionsButton(clusterName).click();
+    await this.builders.pbmAction(action).click();
   };
 }

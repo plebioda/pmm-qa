@@ -164,6 +164,9 @@ export default class DockerHelper {
     this.getContainerByAddress(await api.inventoryApi.getNodeAddress(node_id));
 
   // Empty while the file does not exist.
+  isContainer = (name: string) =>
+    this.cliHelper.execSilent(`docker inspect --type container ${name}`).code === 0;
+
   readFile = (container: string, path: string) =>
     this.cliHelper.execSilent(`docker exec ${container} cat ${path}`).stdout.trim();
 
