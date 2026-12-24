@@ -17,6 +17,8 @@ const pbmHostFactsScript = [
   'echo "secretFiles=$(grep -rlsF -D skip mongodb://om_pbm /tmp /var/tmp /run /dev/shm | grep -cvxF $agentcred)"',
   'echo "unit=$(systemctl is-active pbm-agent)"',
 ].join('; ');
+const pbmStorageKeyDirectory = '/etc/pbm-agent';
+const pbmStorageKeyFile = `${pbmStorageKeyDirectory}/storage.env`;
 
 export interface PbmHostFacts {
   agentCredential: string;
@@ -26,6 +28,12 @@ export interface PbmHostFacts {
   package: string;
   secretFiles: string;
   unit: string;
+}
+
+export interface PbmStorageKeyFile {
+  directory: string;
+  file: string;
+  identity: string;
 }
 
 export default class OperationsBackupHelper {
@@ -40,6 +48,9 @@ export default class OperationsBackupHelper {
         .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
     ) as unknown as PbmHostFacts;
 
+  setStorageKeyFileMode = (container: string, mode: string) =>
+    this.cliHelper.execSilent(`docker exec ${container} chmod ${mode} ${pbmStorageKeyFile}`).assertSuccess();
+
   startPmmAgent = (container: string) =>
     this.cliHelper.execSilent(`docker exec ${container} systemctl start pmm-agent`).assertSuccess();
 
@@ -49,4 +60,15 @@ export default class OperationsBackupHelper {
 
   stopPmmAgent = (container: string) =>
     this.cliHelper.execSilent(`docker exec ${container} systemctl stop pmm-agent`).assertSuccess();
+
+  // Status only, never the file's contents: it holds storage keys.
+  storageKeyFile = (container: string): PbmStorageKeyFile => {
+    const [directory = '', file = '', identity = ''] = this.cliHelper
+      .execSilent(
+        `docker exec ${container} sh -c 'stat -c "%U %G %a %F" ${pbmStorageKeyDirectory} ${pbmStorageKeyFile}; stat -c "%i %Y" ${pbmStorageKeyFile}'`,
+      )
+      .getStdOutLines();
+
+    return { directory, file, identity };
+  };
 }

@@ -101,6 +101,17 @@ each member's files and the test that stops a member's pmm-agent (and starts it 
 The role checks create a Viewer and an Editor user and delete them again, and one test reads a replica set PMM monitors
 that Operations does not manage.
 
+The PBM configuration tests (also `@backup`) need such a replica set whose S3 backup storage is set on the cluster and
+takes its keys from the hosts, every member a container on the runner's Docker host holding the keys in
+`/etc/pbm-agent/storage.env` (a regular file, `root:root`, mode 0600, in a directory `root:root` with mode 0755); one
+test needs a second replica set that inherits the global storage instead. They install PBM through Operations when the
+replica set has none, uninstall it again when the worker ends, and apply the storage; they change and apply the storage
+from Fleet, and refuse, cancel or fail changes; `afterEach` cancels or abandons the configure a test left open, puts
+back the storage it changed (at the cluster or global scope) and applies it again. One test makes the key file readable
+by its group with `chmod` and sets mode 0600 back, never reading or rewriting the file. Two tests wait over five minutes
+for the members' check to age, so they are `@slow`. The test of typed storage keys skips unless PMM allows storage keys
+typed into it (the `backup.storage.credentials` setting).
+
 PMM-T1482 (`@ia`) needs the `webhookd` container on the `pmm-qa` network beside PMM Server.
 It sits behind the `webhookd` compose profile, so a plain `docker compose up -d` skips it;
 start it by name from `e2e_tests/`: `docker compose up -d --no-deps webhookd`.

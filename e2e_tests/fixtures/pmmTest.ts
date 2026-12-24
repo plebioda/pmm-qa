@@ -55,6 +55,7 @@ import LoginPage from '@pages/login.page';
 import ChangePasswordPage from '@pages/changePassword.page';
 import ServerApi from '@api/server.api';
 import OperationsApi from '@api/operations.api';
+import { Timeouts } from '@helpers/timeouts';
 import SearchDashboardsPage from '@pages/searchDashboards.page';
 import ServiceAccountsPage from '@pages/serviceAccounts.page';
 import UsersPage from '@pages/users.page';
@@ -80,14 +81,17 @@ import OperationsInstallPage from '@pages/operations/install.page';
 import OperationsNodesPage from '@pages/operations/nodes.page';
 import OperationsSettingsPage from '@pages/operations/settings.page';
 import {
+  OperationsBackupScope,
   OperationsCluster,
   OperationsFaultNode,
   OperationsInstallShape,
   OperationsNode,
   OperationsPbmCluster,
+  OperationsPbmStorageCluster,
   OperationsStack,
 } from '@interfaces/operations';
 import { operationsNodeLabels } from '@api/operations.api';
+import { pbmStorageKeyFileSafe } from '@testdata/operationsBackup';
 
 const emptyTargetsNeeded = (nodes: string) =>
   `Needs ${nodes} labelled ${operationsNodeLabels.installTarget}=install in PMM`;
@@ -104,7 +108,25 @@ const operationsAdminRequest = async (playwright: PlaywrightWorkerArgs['playwrig
   return request;
 };
 
-const pmmTest = base.extend<{
+// The clusters the PBM configuration tests installed PMM's PBM on, uninstalled again when the worker ends.
+const operationsWorkerTest = base.extend<object, { operationsPbmInstalledClusters: Set<string> }>({
+  operationsPbmInstalledClusters: [
+    async ({ playwright }, use, workerInfo) => {
+      const clusterIds = new Set<string>();
+
+      await use(clusterIds);
+
+      if (clusterIds.size === 0) return;
+
+      await using request = await operationsAdminRequest(playwright, workerInfo.project.use.baseURL);
+      const api = new OperationsApi(request);
+
+      for (const clusterId of clusterIds) await api.settleCluster(clusterId);
+    },
+    { scope: 'worker', timeout: Timeouts.THIRTY_MINUTES },
+  ],
+});
+const pmmTest = operationsWorkerTest.extend<{
   accessControlHelper: AccessControlHelper;
   accessRolesPage: AccessRolesPage;
   advisorInsightsPage: AdvisorInsightsPage;
@@ -161,6 +183,7 @@ const pmmTest = base.extend<{
   portalRemoval: PortalRemoval;
   queryAnalytics: QueryAnalytics;
   nodesPage: NodesPage;
+  operationsAdminApi: OperationsApi;
   operationsApi: OperationsApi;
   operationsAutomationsPage: OperationsAutomationsPage;
   operationsBackupHelper: OperationsBackupHelper;
@@ -176,6 +199,9 @@ const pmmTest = base.extend<{
   operationsPbmCluster: OperationsPbmCluster;
   operationsPbmClusterOs: string | undefined;
   operationsPbmContainerCluster: OperationsPbmCluster;
+  operationsPbmStorageCluster: OperationsPbmStorageCluster;
+  operationsPbmStorageScope: OperationsBackupScope;
+  operationsPbmTypedKeys: boolean;
   operationsSpareTarget: OperationsNode;
   operationsStack: OperationsStack;
   operationsNodesPage: OperationsNodesPage;
@@ -328,6 +354,13 @@ const pmmTest = base.extend<{
     await mySqlDbHelper.close();
   },
   nodesPage: async ({ page }, use) => await use(new NodesPage(page)),
+  // For setting a cluster up and back while the page is signed in as another role.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test or hook calling it skips when Operations is off
+  operationsAdminApi: async ({ baseURL, operationsStack, playwright }, use) => {
+    await using request = await operationsAdminRequest(playwright, baseURL);
+
+    await use(new OperationsApi(request));
+  },
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test or hook calling it skips when Operations is off
   operationsApi: async ({ operationsStack, page }, use) => await use(new OperationsApi(page.request)),
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
@@ -439,6 +472,71 @@ const pmmTest = base.extend<{
     );
     await use(operationsPbmCluster);
   },
+  // PMM's PBM on a replica set whose S3 storage takes its keys from each member's storage key file, applied.
+  operationsPbmStorageCluster: async (
+    {
+      baseURL,
+      dockerHelper,
+      operationsBackupHelper,
+      operationsPbmInstalledClusters,
+      operationsPbmStorageScope,
+      operationsPbmTypedKeys,
+      operationsStack,
+      playwright,
+    },
+    use,
+    testInfo,
+  ) => {
+    await using request = await operationsAdminRequest(playwright, baseURL);
+    const api = new OperationsApi(request);
+    const source = { cluster: 'OM_SETTING_SOURCE_CLUSTER', global: 'OM_SETTING_SOURCE_GLOBAL' }[
+      operationsPbmStorageScope
+    ];
+    const clusters: OperationsPbmStorageCluster[] = [];
+
+    testInfo.skip(
+      operationsPbmTypedKeys && !(await api.backupStorage()).typedKeysOpen,
+      'Needs storage keys typed into PMM allowed, the backup.storage.credentials setting',
+    );
+
+    for (const { cluster } of await api.managedReplicaSets(operationsStack)) {
+      const { source: found, storage } = await api.backupStorage(cluster.clusterId);
+      const keyFilesSafe =
+        cluster.members.length > 0 &&
+        cluster.members.every(({ container }) => {
+          if (!container || !dockerHelper.isContainer(container)) return false;
+
+          const { directory, file } = operationsBackupHelper.storageKeyFile(container);
+
+          return directory === pbmStorageKeyFileSafe.directory && file === pbmStorageKeyFileSafe.file;
+        });
+
+      if (
+        keyFilesSafe &&
+        found === source &&
+        storage?.credential_source === 'host' &&
+        ['s3', 's3_compatible'].includes(storage.type)
+      ) {
+        clusters.push({ ...cluster, scope: operationsPbmStorageScope, storage });
+      }
+    }
+
+    testInfo.skip(
+      clusters.length === 0,
+      emptyTargetsNeeded(
+        `a replica set Operations manages, with S3 storage ${operationsPbmStorageScope === 'cluster' ? 'set on the cluster' : 'inherited from the global settings'} taking its keys from the hosts and every member a container on this Docker host holding ${pbmStorageKeyFileSafe.file} /etc/pbm-agent/storage.env, on nodes`,
+      ),
+    );
+
+    if (!(await api.pbmSummary(clusters[0].clusterId)).installed_by_operations) {
+      operationsPbmInstalledClusters.add(clusters[0].clusterId);
+    }
+
+    await api.readyForConfigure(clusters[0]);
+    await use(clusters[0]);
+  },
+  operationsPbmStorageScope: ['cluster', { option: true }],
+  operationsPbmTypedKeys: [false, { option: true }],
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsSettingsPage: async ({ operationsStack, page }, use) =>
     await use(new OperationsSettingsPage(page)),

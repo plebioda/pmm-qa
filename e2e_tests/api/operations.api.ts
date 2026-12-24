@@ -1,11 +1,14 @@
+import { isDeepStrictEqual } from 'node:util';
 import { APIRequestContext, expect } from '@playwright/test';
 import apiEndpoints from '@helpers/apiEndpoints';
 import { Timeouts } from '@helpers/timeouts';
 import { GetNode, GetService, ServiceType } from '@interfaces/inventory';
 import {
+  OperationsBackupStorage,
   OperationsCluster,
   OperationsMemberRole,
   OperationsPbmCluster,
+  OperationsPbmStorageCluster,
   OperationsStack,
 } from '@interfaces/operations';
 import { PrometheusSample } from '@interfaces/prometheus';
@@ -35,6 +38,10 @@ interface InventoryHost {
   unregistered_mongods?: { port?: number }[];
 }
 
+interface BackupConfigurePlan {
+  changes?: { new_value: string; old_value: string; path: string; secret_state: string }[];
+}
+
 interface ClusterCall {
   message: string;
   operationId: string;
@@ -45,8 +52,10 @@ interface Operation {
   cluster_id?: string | null;
   created_at: string;
   error_code?: string;
+  finished_at?: string;
   id: string;
   kind: string;
+  started_at?: string;
   status: string;
   version: number;
 }
@@ -57,9 +66,16 @@ interface OperationStep {
   target_id: string;
 }
 
+interface OmSetting {
+  key: string;
+  source: string;
+  value?: unknown;
+}
+
 interface PbmSummary {
   backup_owner?: string;
   cluster_id: string;
+  configure?: { operation_id?: string; reason?: string; state: string };
   installed_by_operations?: boolean;
   members?:
     | {
@@ -96,8 +112,19 @@ export const operationsNodeLabels = { fault: 'operations_e2e_fault', installTarg
 const pmmInventorySyncer = 'app.extensions.sync.syncers.pmm.PMMSyncer';
 const closedOperationStatuses = new Set(['abandoned', 'cancelled', 'external', 'rolled_back', 'succeeded']);
 const pendingOperationStatuses = new Set(['awaiting_confirmation', 'checking', 'queued', 'verify_pending']);
-const pbmKinds = new Set(['pbm.install', 'pbm.uninstall']);
+const pbmKinds = new Set(['pbm.configure', 'pbm.install', 'pbm.uninstall']);
+const staleConfirmRefusal = 'reviewed plan is stale; operation returned to checking';
 const clusterTeardownKinds = new Set(['release', 'uninstall']);
+const backupStorageKey = 'backup.storage';
+const typedKeysKey = 'backup.storage.credentials';
+// The settings carry the storage's type and key source in lower case; the write takes the API's enum names.
+const backupStorageInput = (storage: OperationsBackupStorage) => ({
+  ...storage,
+  credential_source: storage.credential_source
+    ? `BACKUP_CREDENTIAL_SOURCE_${storage.credential_source.toUpperCase()}`
+    : undefined,
+  type: `BACKUP_STORAGE_TYPE_${storage.type.toUpperCase()}`,
+});
 const clusterKinds: Record<string, OperationsCluster['kind']> = {
   CLUSTER_TYPE_REPLICA_SET: 'replicaset',
   CLUSTER_TYPE_SHARDED: 'sharded',
@@ -169,12 +196,41 @@ export default class OperationsApi {
     ) as Record<keyof typeof calls, number>;
   };
 
+  // Sent as the signed-in user; the storage write names the cluster and nothing else, so no role could save it.
+  adminOnlyConfigureCallStatuses = async (clusterId: string, operationId: string) => {
+    const { backupConfigurePlans, backupStorage, clusters } = apiEndpoints.operations;
+
+    return {
+      'configure PBM': (
+        await this.request.post(`${clusters}/${clusterId}:configurePbm`, { data: {} })
+      ).status(),
+      'read the change': (await this.request.get(`${backupConfigurePlans}/${operationId}`)).status(),
+      'save the storage': (
+        await this.request.put(backupStorage, { data: { cluster_id: clusterId } })
+      ).status(),
+    };
+  };
+
   adminOnlyPbmCallStatuses = async () => {
     const { clusters } = apiEndpoints.operations;
 
     return {
       'install PBM': (await this.request.post(`${clusters}/absent:installPbm`, { data: {} })).status(),
       'uninstall PBM': (await this.request.post(`${clusters}/absent:uninstallPbm`, { data: {} })).status(),
+    };
+  };
+
+  // A cluster's effective storage, or the global one without a cluster.
+  backupStorage = async (clusterId?: string) => {
+    const { settings = [] } = await this.getJson<{ settings?: OmSetting[] }>(
+      `${apiEndpoints.operations.adminSettings}${clusterId ? `?cluster_id=${clusterId}` : ''}`,
+    );
+    const setting = settings.find(({ key }) => key === backupStorageKey);
+
+    return {
+      source: setting?.source ?? '',
+      storage: (setting?.value ?? null) as OperationsBackupStorage | null,
+      typedKeysOpen: settings.some(({ key }) => key === typedKeysKey),
     };
   };
 
@@ -185,6 +241,45 @@ export default class OperationsApi {
     const body = (await response.json()) as { message?: string; operation_id?: string };
 
     return { message: body.message ?? '', operationId: body.operation_id ?? '', status: response.status() };
+  };
+
+  configurePbm = async (clusterId: string) => {
+    const call = await this.request.post(`${apiEndpoints.operations.clusters}/${clusterId}:configurePbm`, {
+      data: {},
+    });
+
+    expect(call.status(), `configuring PBM on ${clusterId}: ${await call.text()}`).toEqual(200);
+
+    return ((await call.json()) as { operation_id: string }).operation_id;
+  };
+
+  configurePlan = async (operationId: string) =>
+    await this.getJson<BackupConfigurePlan>(`${apiEndpoints.operations.backupConfigurePlans}/${operationId}`);
+
+  // PMM refuses a confirm when the members' check aged past five minutes and returns the operation to checking, so
+  // it is confirmed again each time it awaits one.
+  confirmOperation = async (operationId: string, timeout: number) => {
+    let operation = await this.waitForOperation(
+      operationId,
+      ['awaiting_confirmation'],
+      Timeouts.FIVE_MINUTES,
+    );
+
+    while (operation.status === 'awaiting_confirmation') {
+      const response = await this.request.post(
+        `${apiEndpoints.operations.operations}/${operationId}:confirm`,
+        {
+          data: { version: operation.version },
+        },
+      );
+      const { message } = (await response.json()) as { message?: string };
+
+      expect(
+        response.ok() || message === staleConfirmRefusal,
+        `confirm operation ${operationId}: ${response.status()} ${message ?? ''}`,
+      ).toBe(true);
+      operation = await this.waitForOperation(operationId, ['awaiting_confirmation', 'succeeded'], timeout);
+    }
   };
 
   // PMM Extensions keeps a removed service until two of its pulls of PMM's inventory miss it, so each try asks for one.
@@ -267,6 +362,17 @@ export default class OperationsApi {
 
     return runs.filter((run) => run.replica_set_name.startsWith(replicaSetPrefix));
   };
+
+  // The configure check reads the members before an operation starts, or before it ends when it never starts.
+  lastConfigureCheck = async (clusterId: string) =>
+    Math.max(
+      0,
+      ...(await this.operations(clusterId))
+        .filter(({ kind }) => kind === 'pbm.configure')
+        .map(({ finished_at, started_at }) =>
+          Date.parse(started_at ?? finished_at ?? new Date().toISOString()),
+        ),
+    );
 
   latestOperation = async (clusterId: string, kind: string) => {
     const [latest] = (await this.operations(clusterId))
@@ -370,6 +476,43 @@ export default class OperationsApi {
     return summary as PbmSummary;
   };
 
+  // PMM's PBM on the cluster, applying the storage captured for it: cluster scope, or global for an inheriting one.
+  readyForConfigure = async ({ clusterId, scope, storage }: OperationsPbmStorageCluster) => {
+    const storageScope = scope === 'cluster' ? clusterId : undefined;
+
+    await this.settleOperations(clusterId);
+
+    if (!(await this.pbmSummary(clusterId)).installed_by_operations) {
+      await this.waitForOperation(await this.installPbm(clusterId), ['succeeded'], Timeouts.TEN_MINUTES);
+    }
+    if (!isDeepStrictEqual((await this.backupStorage(storageScope)).storage, storage)) {
+      const operationId = await this.saveBackupStorage(storage, storageScope);
+
+      if (operationId) await this.confirmOperation(operationId, Timeouts.FIVE_MINUTES);
+    }
+    if ((await this.pbmSummary(clusterId)).configure?.state === 'pending_apply') {
+      await this.confirmOperation(await this.configurePbm(clusterId), Timeouts.FIVE_MINUTES);
+    }
+
+    await this.waitForConfigureState(clusterId, 'applied');
+  };
+
+  // A configure check reuses the members' facts for five minutes, so one failed on a key file keeps failing after the
+  // file is fixed; resuming it reads the members again, and the resumed configure is cancelled.
+  recheckFailedConfigure = async (clusterId: string) => {
+    const failed = (await this.operations(clusterId)).find(
+      ({ kind, status }) => kind === 'pbm.configure' && status === 'failed',
+    );
+
+    if (!failed) return;
+
+    await this.operationAction(failed, 'resume');
+    await this.operationAction(
+      await this.waitForOperation(failed.id, ['awaiting_confirmation'], Timeouts.FIVE_MINUTES),
+      'cancel',
+    );
+  };
+
   rescanHosts = async (nodeIds: string[]) => {
     await this.waitForScan(await this.triggerScan(nodeIds));
 
@@ -396,13 +539,40 @@ export default class OperationsApi {
   runningInstalls = async (replicaSetPrefix: string) =>
     (await this.installs(replicaSetPrefix)).filter((run) => run.status === 'running');
 
-  // Cancels a release or cluster uninstall, never confirms one.
+  // At the cluster's scope PMM proposes the change and returns the configure that applies it; globally it writes it.
+  saveBackupStorage = async (storage: OperationsBackupStorage, clusterId?: string) => {
+    const response = await this.request.put(apiEndpoints.operations.backupStorage, {
+      data: { cluster_id: clusterId, storage: backupStorageInput(storage) },
+    });
+
+    expect(response.status(), `saving the backup storage: ${await response.text()}`).toEqual(200);
+
+    return ((await response.json()) as { operation_id?: string }).operation_id ?? '';
+  };
+
   settleCluster = async (clusterId: string) => {
+    await this.settleOperations(clusterId);
+
+    if ((await this.pbmSummary(clusterId)).installed_by_operations) {
+      const call = await this.clusterCall(clusterId, 'uninstallPbm');
+
+      expect(call.status, `uninstalling PBM from ${clusterId}: ${call.message}`).toEqual(200);
+      await this.confirmOperation(call.operationId, Timeouts.TEN_MINUTES);
+    }
+
+    return await this.waitForPbmState(clusterId, ['not_installed'], '');
+  };
+
+  // Cancels a release, cluster uninstall or PBM configure, never confirms one.
+  settleOperations = async (clusterId: string) => {
     await expect(async () => {
       for (const operation of (await this.operations(clusterId)).filter(
         ({ status }) => !closedOperationStatuses.has(status),
       )) {
-        if (clusterTeardownKinds.has(operation.kind) && pendingOperationStatuses.has(operation.status)) {
+        if (
+          (clusterTeardownKinds.has(operation.kind) || operation.kind === 'pbm.configure') &&
+          pendingOperationStatuses.has(operation.status)
+        ) {
           await this.operationAction(operation, 'cancel');
         }
         if (pbmKinds.has(operation.kind) && operation.status === 'failed') {
@@ -423,19 +593,6 @@ export default class OperationsApi {
         `operations still open on cluster ${clusterId}`,
       ).toEqual([]);
     }).toPass({ intervals: [Timeouts.TEN_SECONDS], timeout: Timeouts.FIFTEEN_MINUTES });
-
-    if ((await this.pbmSummary(clusterId)).installed_by_operations) {
-      const call = await this.clusterCall(clusterId, 'uninstallPbm');
-
-      expect(call.status, `uninstalling PBM from ${clusterId}: ${call.message}`).toEqual(200);
-      await this.operationAction(
-        await this.waitForOperation(call.operationId, ['awaiting_confirmation'], Timeouts.FIVE_MINUTES),
-        'confirm',
-      );
-      await this.waitForOperation(call.operationId, ['succeeded'], Timeouts.TEN_MINUTES);
-    }
-
-    return await this.waitForPbmState(clusterId, 'not_installed', '');
   };
 
   // The clusters PMM's inventory names, without the fault nodes' own. A member's state and endpoint are what
@@ -580,6 +737,16 @@ export default class OperationsApi {
     }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.FIVE_MINUTES });
   };
 
+  waitForConfigureState = async (clusterId: string, state: string) => {
+    await expect
+      .poll(async () => (await this.pbmSummary(clusterId)).configure?.state, {
+        intervals: [Timeouts.FIVE_SECONDS],
+        message: `the PBM configure state of cluster ${clusterId}`,
+        timeout: Timeouts.TWO_MINUTES,
+      })
+      .toEqual(state);
+  };
+
   // An operation that settles anywhere else than the statuses awaited fails the wait at once.
   waitForOperation = async (operationId: string, statuses: string[], timeout: number) => {
     let operation = (await this.operation(operationId)).operation;
@@ -602,15 +769,15 @@ export default class OperationsApi {
   };
 
   // pmm-managed's copy of the members' backup facts trails PMM Extensions' scans by up to about 40 seconds.
-  waitForPbmState = async (clusterId: string, state: string, backupOwner: string) => {
+  waitForPbmState = async (clusterId: string, states: string[], backupOwner: string) => {
     let summary = await this.pbmSummary(clusterId);
 
     await expect(async () => {
       summary = await this.pbmSummary(clusterId);
       expect(
-        { backupOwner: summary.backup_owner ?? '', state: summary.state },
-        `the backup summary of cluster ${clusterId}`,
-      ).toEqual({ backupOwner, state });
+        { backupOwner: summary.backup_owner ?? '', state: states.includes(summary.state) },
+        `the backup summary of cluster ${clusterId}, state ${summary.state} (expected one of ${states.join(', ')})`,
+      ).toEqual({ backupOwner, state: true });
     }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.FIVE_MINUTES });
 
     return summary;

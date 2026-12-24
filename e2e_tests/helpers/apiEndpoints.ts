@@ -79,6 +79,9 @@ const apiEndpoints = {
     services: '/v1/management/services',
   },
   operations: {
+    adminSettings: '/v1/om/adminSettings',
+    backupConfigurePlans: '/v1/om/backupConfigurePlans',
+    backupStorage: '/v1/om/settings/backupStorage',
     bootstrapRuns: '/v1/om/inventory/bootstrap-runs',
     clusters: '/v1/om/clusters',
     config: '/v1/om/inventory/config',

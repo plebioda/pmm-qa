@@ -67,3 +67,18 @@ export interface OperationsPbmCluster {
   name: string;
   os: string | null;
 }
+
+export interface OperationsBackupStorage {
+  credential_source?: string;
+  filesystem?: { path: string };
+  path_template?: string;
+  s3?: { bucket: string; endpoint?: string; region?: string };
+  type: string;
+}
+
+export type OperationsBackupScope = 'cluster' | 'global';
+
+export interface OperationsPbmStorageCluster extends OperationsPbmCluster {
+  scope: OperationsBackupScope;
+  storage: OperationsBackupStorage;
+}
