@@ -2,7 +2,13 @@ import pmmTest from '@fixtures/pmmTest';
 import { expect } from '@playwright/test';
 import { Timeouts } from '@helpers/timeouts';
 import { expectedFault, operationsInstallFaults } from '@testdata/operationsFaults';
-import { operationsInstallFormRefusals, operationsInstallShapes } from '@testdata/operationsInstalls';
+import {
+  operationsAbortPoints,
+  operationsInstallFormRefusals,
+  operationsInstallOses,
+  operationsInstallShapes,
+  operationsKeyFileRefusal,
+} from '@testdata/operationsInstalls';
 
 const replicaSetPrefix = `e2e-install-${Date.now()}`;
 
@@ -87,97 +93,214 @@ for (const [fault, expected] of Object.entries(operationsInstallFaults)) {
   );
 }
 
-pmmTest(
-  'PMM-TXXXX - Verify aborting an install rolls back what it installed and frees the node @operations',
-  async ({
-    operationsApi,
-    operationsAutomationsPage,
-    operationsHelper,
-    operationsInstallPage,
-    operationsInstallTarget,
-    operationsNodesPage,
-    page,
-  }) => {
-    const replicaSetName = `${replicaSetPrefix}-abort`;
-    const footprint = operationsHelper.installFootprint(operationsInstallTarget.nodeName);
+for (const os of operationsInstallOses) {
+  pmmTest.describe(`Abort an install on ${os}`, () => {
+    pmmTest.use({ operationsInstallShape: { members: 1, os, port: 27_017 } });
 
-    await operationsInstallPage.open(operationsInstallTarget.nodeId);
-    await operationsInstallPage.install(replicaSetName);
+    for (const [abortPoint, { interrupts, label, ...progress }] of Object.entries(operationsAbortPoints)) {
+      pmmTest.describe(abortPoint, () => {
+        const replicaSetName = `${replicaSetPrefix}-abort-${os}-${interrupts}`;
 
-    await pmmTest.step('Abort the install while it installs packages', async () => {
-      await expect(
-        operationsAutomationsPage.builders.installProgress(
-          replicaSetName,
-          operationsAutomationsPage.steps.installPackages,
-        ),
-      ).toBeVisible({ timeout: Timeouts.TWO_MINUTES });
+        pmmTest.afterEach(async ({ operationsApi, operationsHelper, operationsInstallTargets }) => {
+          await operationsApi.abortInstalls(replicaSetName);
+          await operationsHelper.removeReplicaSet(replicaSetName, operationsInstallTargets);
+        });
 
-      const { run_id: runId } = await operationsApi.install(replicaSetName);
+        pmmTest(
+          `PMM-TXXXX - Verify aborting an install ${abortPoint} rolls back what it installed and leaves the node as it was @operations | ${os}`,
+          async ({
+            operationsApi,
+            operationsAutomationsPage,
+            operationsHelper,
+            operationsInstallPage,
+            operationsInstallTarget,
+            operationsNodesPage,
+            page,
+          }) => {
+            const { nodeId, nodeName } = operationsInstallTarget;
+            const footprint = operationsHelper.installFootprint(nodeName);
 
-      await expect
-        .poll(() => operationsHelper.installMarker(operationsInstallTarget.nodeName), {
-          message: 'the run id install_package writes on the node as it starts',
-          timeout: Timeouts.ONE_MINUTE,
-        })
-        .toEqual(runId);
-      await operationsAutomationsPage.builders.abortButton(replicaSetName).click();
-      await operationsAutomationsPage.buttons.confirmAbort.click();
-    });
+            expect(footprint.packages, 'the packages on the node before the install').not.toEqual([]);
 
-    await pmmTest.step('Verify the install rolls back what it installed', async () => {
-      await expect(
-        operationsAutomationsPage.builders.installStatus(replicaSetName, 'Rolled back'),
-      ).toBeVisible({
-        timeout: Timeouts.FIVE_MINUTES,
+            await operationsInstallPage.open(nodeId);
+            await operationsInstallPage.install(replicaSetName);
+
+            await pmmTest.step(`Abort the install ${abortPoint}`, async () => {
+              await expect(operationsAutomationsPage.builders.abortButton(replicaSetName)).toBeVisible({
+                timeout: Timeouts.ONE_MINUTE,
+              });
+
+              const { run_id: runId } = await operationsApi.install(replicaSetName);
+
+              await expect(async () => {
+                expect(
+                  await operationsHelper.runProgress(replicaSetName, nodeName),
+                  `the install's steps on the node, its claim on the node, its run record and mongod`,
+                ).toMatchObject({
+                  ...progress,
+                  claimedBy: runId,
+                  record: expect.arrayContaining(['install-started']),
+                });
+                await expect(
+                  operationsAutomationsPage.builders.installProgress(
+                    replicaSetName,
+                    operationsAutomationsPage.steps[label],
+                  ),
+                ).toBeVisible({ timeout: Timeouts.FIVE_SECONDS });
+              }).toPass({ intervals: [Timeouts.ONE_SECOND], timeout: Timeouts.FIVE_MINUTES });
+              await operationsAutomationsPage.builders.abortButton(replicaSetName).click();
+              await operationsAutomationsPage.buttons.confirmAbort.click();
+            });
+
+            await pmmTest.step(
+              'Verify the install stops mongod, removes its packages and its data, and rolls back',
+              async () => {
+                await expect(
+                  operationsAutomationsPage.builders.installStatus(replicaSetName, 'Rolled back'),
+                ).toBeVisible({
+                  timeout: Timeouts.FIVE_MINUTES,
+                });
+
+                expect
+                  .soft(
+                    (await operationsHelper.runProgress(replicaSetName, nodeName)).steps[interrupts],
+                    `the ${interrupts} step the abort interrupted`,
+                  )
+                  .not.toEqual('succeeded');
+
+                for (const rollbackStep of [
+                  operationsAutomationsPage.steps.stopService,
+                  operationsAutomationsPage.steps.removePackages,
+                  operationsAutomationsPage.steps.removeData,
+                ]) {
+                  await expect(
+                    operationsAutomationsPage.builders.installStep(replicaSetName, rollbackStep, 'Succeeded'),
+                  ).toBeVisible();
+                }
+              },
+            );
+
+            await pmmTest.step(
+              'Verify the steps left no script or temporary file behind, each script with a name and checksum of its own',
+              async () => {
+                const traces = await operationsHelper.stepTraces(replicaSetName, [nodeName]);
+
+                expect(traces.nodesWithoutSteps, 'nodes the install ran no step on').toEqual([]);
+                expect
+                  .soft(traces.folders, 'what the allocation folder of each step kept')
+                  .toEqual(traces.stepNodes.map((node) => `${node} args_file`));
+                expect.soft(traces.tempFiles, 'temporary files the steps left in /tmp').toEqual([]);
+                expect
+                  .soft(
+                    traces.names.filter((name) => !/_\d+\.sh$/.test(name)),
+                    'step scripts not named after their attempt',
+                  )
+                  .toEqual([]);
+                expect.soft(traces.repeatedNames, 'step script names used twice').toEqual([]);
+                expect.soft(traces.repeatedChecksums, 'step script checksums used twice').toEqual([]);
+              },
+            );
+
+            await pmmTest.step(
+              'Verify the node is as before the install and free to install on again',
+              async () => {
+                const after = operationsHelper.installFootprint(nodeName);
+
+                expect
+                  .soft(after.repositories, 'the repository files, with their checksums or link targets')
+                  .toEqual(footprint.repositories);
+                expect
+                  .soft(
+                    operationsHelper.packageChanges(nodeName, footprint.packages, after.packages),
+                    'packages added, removed or changed, apart from those the install upgraded',
+                  )
+                  .toEqual([]);
+                expect.soft(after.accounts, 'the mongod user and group').toEqual(footprint.accounts);
+                expect
+                  .soft(after.paths, 'the MongoDB paths, with their type, mode and owner')
+                  .toEqual(footprint.paths);
+                expect.soft(after.services, 'the mongod service').toEqual(footprint.services);
+                await page.goto(operationsNodesPage.url);
+                await expect(
+                  operationsNodesPage.builders.nodeText(nodeName, operationsNodesPage.noDatabase),
+                ).toBeVisible();
+                await expect(operationsNodesPage.builders.installButton(nodeName)).toBeEnabled();
+              },
+            );
+          },
+        );
       });
-      await expect(
-        operationsAutomationsPage.builders.installStep(
-          replicaSetName,
-          operationsAutomationsPage.steps.removePackages,
-          'Succeeded',
-        ),
-      ).toBeVisible();
-    });
+    }
+  });
+}
 
-    await pmmTest.step(
-      'Verify the steps left no script or temporary file behind, each script with a name and checksum of its own',
-      async () => {
-        const traces = await operationsHelper.stepTraces(replicaSetName, [operationsInstallTarget.nodeName]);
+pmmTest.describe('Install on a node that has its own keyFile', () => {
+  const replicaSetName = `${replicaSetPrefix}-keyfile`;
 
-        expect(traces.nodesWithoutSteps, 'nodes the install ran no step on').toEqual([]);
-        expect
-          .soft(traces.folders, 'what the allocation folder of each step kept')
-          .toEqual(traces.stepNodes.map((node) => `${node} args_file`));
-        expect.soft(traces.tempFiles, 'temporary files the steps left in /tmp').toEqual([]);
-        expect
-          .soft(
-            traces.names.filter((name) => !/_\d+\.sh$/.test(name)),
-            'step scripts not named after their attempt',
-          )
-          .toEqual([]);
-        expect.soft(traces.repeatedNames, 'step script names used twice').toEqual([]);
-        expect.soft(traces.repeatedChecksums, 'step script checksums used twice').toEqual([]);
-      },
-    );
+  pmmTest.afterEach(
+    async ({ operationsApi, operationsHelper, operationsInstallTarget, operationsInstallTargets }) => {
+      await operationsApi.abortInstalls(replicaSetName);
+      await operationsHelper.removeReplicaSet(replicaSetName, operationsInstallTargets);
+      operationsHelper.removeKeyFile(operationsInstallTarget.nodeName);
+    },
+  );
 
-    await pmmTest.step('Verify the node is as before the install and free to install on again', async () => {
-      expect(
-        operationsHelper.installFootprint(operationsInstallTarget.nodeName),
-        "the node's Percona repositories, package count, mongod user and group, and MongoDB folders",
-      ).toEqual(footprint);
-      await page.goto(operationsNodesPage.url);
-      await expect(
-        operationsNodesPage.builders.nodeText(
-          operationsInstallTarget.nodeName,
-          operationsNodesPage.noDatabase,
-        ),
-      ).toBeVisible();
-      await expect(
-        operationsNodesPage.builders.installButton(operationsInstallTarget.nodeName),
-      ).toBeEnabled();
-    });
-  },
-);
+  pmmTest(
+    'PMM-TXXXX - Verify an install refuses a node that has its own /etc/mongod.key at its first step and leaves the file as it was @operations',
+    async ({
+      operationsAutomationsPage,
+      operationsHelper,
+      operationsInstallPage,
+      operationsInstallTarget,
+    }) => {
+      const { nodeId, nodeName } = operationsInstallTarget;
+
+      operationsHelper.createKeyFile(nodeName);
+
+      const keyFile = operationsHelper.keyFile(nodeName);
+
+      await operationsInstallPage.open(nodeId);
+      await operationsInstallPage.install(replicaSetName);
+
+      await pmmTest.step(
+        'Verify the install fails at its first step, saying why, and rolls back',
+        async () => {
+          await expect(
+            operationsAutomationsPage.builders.installStatus(replicaSetName, 'Rolled back'),
+          ).toBeVisible({
+            timeout: Timeouts.FIVE_MINUTES,
+          });
+          await expect(
+            operationsAutomationsPage.builders.failedStep(
+              replicaSetName,
+              operationsKeyFileRefusal.failsAt,
+              operationsKeyFileRefusal.error,
+            ),
+          ).toBeVisible();
+          await operationsAutomationsPage.builders.installReason(replicaSetName, 'Rolled back').hover();
+          await expect(operationsAutomationsPage.elements.tooltip).toContainText(
+            operationsKeyFileRefusal.error,
+          );
+        },
+      );
+
+      await pmmTest.step(
+        'Verify the keyFile is as it was and the install left no claim on the node',
+        async () => {
+          expect
+            .soft(operationsHelper.keyFile(nodeName), 'the type, mode, owner and checksum of /etc/mongod.key')
+            .toEqual(keyFile);
+          expect
+            .soft(
+              operationsHelper.installState(nodeName),
+              'the run id the node is claimed by and the entries of its run record',
+            )
+            .toMatchObject({ claimedBy: '', record: [] });
+        },
+      );
+    },
+  );
+});
 
 pmmTest(
   'PMM-TXXXX - Verify the install wizard refuses nodes of different Linux distributions before Configure, naming each node @operations',

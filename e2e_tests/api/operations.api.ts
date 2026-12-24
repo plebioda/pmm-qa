@@ -4,9 +4,14 @@ import { Timeouts } from '@helpers/timeouts';
 import { GetService, ServiceType } from '@interfaces/inventory';
 import { OperationsCluster, OperationsMemberRole, OperationsStack } from '@interfaces/operations';
 
+interface BootstrapStep {
+  name: string;
+  status: string;
+}
+
 interface BootstrapRun {
   cancel_requested?: boolean;
-  hosts?: { finalize_steps?: { name: string; status: string }[] }[];
+  hosts?: { finalize_steps?: BootstrapStep[]; steps?: BootstrapStep[] }[];
   replica_set_name: string;
   run_id: string;
   started_at: string;

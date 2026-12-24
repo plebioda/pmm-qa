@@ -12,7 +12,10 @@ export default class OperationsAutomationsPage extends BasePage {
   readonly steps = {
     formReplicaSet: 'Forming the replica set and creating users',
     installPackages: 'Installing packages',
+    removeData: 'Removing data directories',
     removePackages: 'Removing packages',
+    stopService: 'Stopping mongod',
+    verifyMongod: 'Verifying mongod',
   };
   builders = {
     abortButton: (replicaSetName: string) =>
