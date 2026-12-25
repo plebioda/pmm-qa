@@ -6,6 +6,7 @@ import { GetNode, GetService, ServiceType } from '@interfaces/inventory';
 import {
   OperationsBackupStorage,
   OperationsCluster,
+  OperationsMadeBackups,
   OperationsMemberRole,
   OperationsPbmCluster,
   OperationsPbmStorageCluster,
@@ -40,6 +41,17 @@ interface InventoryHost {
 
 interface BackupConfigurePlan {
   changes?: { new_value: string; old_value: string; path: string; secret_state: string }[];
+}
+
+interface Backup {
+  backup_id: string;
+  name: string;
+  operation_id?: string;
+  origin: string;
+  size_bytes?: string;
+  status: string;
+  type: string;
+  warnings?: string[];
 }
 
 interface ClusterCall {
@@ -104,7 +116,7 @@ interface TopologyCluster {
   type?: string;
 }
 
-type ClusterAction = 'installPbm' | 'release' | 'uninstall' | 'uninstallPbm';
+type ClusterAction = 'configurePbm' | 'installPbm' | 'release' | 'runBackup' | 'uninstall' | 'uninstallPbm';
 type OperationAction = 'abandon' | 'cancel' | 'confirm' | 'resume';
 
 export const operationsNodeLabels = { fault: 'operations_e2e_fault', installTarget: 'operations_e2e_target' };
@@ -112,9 +124,11 @@ export const operationsNodeLabels = { fault: 'operations_e2e_fault', installTarg
 const pmmInventorySyncer = 'app.extensions.sync.syncers.pmm.PMMSyncer';
 const closedOperationStatuses = new Set(['abandoned', 'cancelled', 'external', 'rolled_back', 'succeeded']);
 const pendingOperationStatuses = new Set(['awaiting_confirmation', 'checking', 'queued', 'verify_pending']);
-const pbmKinds = new Set(['pbm.configure', 'pbm.install', 'pbm.uninstall']);
+const pbmKinds = new Set(['backup.delete', 'backup.run', 'pbm.configure', 'pbm.install', 'pbm.uninstall']);
+const cancelledKinds = new Set(['backup.delete', 'backup.run', 'pbm.configure', 'release', 'uninstall']);
 const staleConfirmRefusal = 'reviewed plan is stale; operation returned to checking';
 const clusterTeardownKinds = new Set(['release', 'uninstall']);
+const backupEnabledKey = 'backup.enabled';
 const backupStorageKey = 'backup.storage';
 const typedKeysKey = 'backup.storage.credentials';
 // The settings carry the storage's type and key source in lower case; the write takes the API's enum names.
@@ -179,6 +193,15 @@ export default class OperationsApi {
     }).toPass({ intervals: [Timeouts.FIVE_SECONDS], timeout: Timeouts.TEN_MINUTES });
   };
 
+  adminOnlyBackupCallStatuses = async (clusterId: string, backupId: string) => {
+    const { backups, clusters } = apiEndpoints.operations;
+
+    return {
+      'back up now': (await this.request.post(`${clusters}/${clusterId}:runBackup`, { data: {} })).status(),
+      'delete the backup': (await this.request.delete(`${backups}/${backupId}`)).status(),
+    };
+  };
+
   // Each call PMM keeps for an admin, sent as the signed-in user against ids nothing has.
   adminOnlyCallStatuses = async () => {
     const { bootstrapRuns, config, hosts, scans, services } = apiEndpoints.operations;
@@ -220,11 +243,56 @@ export default class OperationsApi {
     };
   };
 
+  adminSettings = async (clusterId?: string) =>
+    (
+      await this.getJson<{ settings?: OmSetting[] }>(
+        `${apiEndpoints.operations.adminSettings}${clusterId ? `?cluster_id=${clusterId}` : ''}`,
+      )
+    ).settings ?? [];
+
+  // Needs a cluster with no operation open, as it settles none, and applies no storage but the one captured.
+  applyBackupStorage = async ({ clusterId, scope, storage }: OperationsPbmStorageCluster) => {
+    await this.ensurePbm(clusterId);
+
+    if (scope === 'cluster' && !isDeepStrictEqual((await this.backupStorage(clusterId)).storage, storage)) {
+      const operationId = await this.saveBackupStorage(storage, clusterId);
+
+      if (operationId) await this.confirmOperation(operationId, Timeouts.FIVE_MINUTES);
+    }
+
+    expect(
+      (await this.backupStorage(clusterId)).storage,
+      `the backup storage of cluster ${clusterId}`,
+    ).toEqual(storage);
+
+    if (
+      (await this.pbmSummary(clusterId)).configure?.state === 'pending_apply' ||
+      (await this.configureAbandoned(clusterId))
+    ) {
+      await this.confirmOperation(await this.configurePbm(clusterId), Timeouts.FIVE_MINUTES);
+    }
+
+    await this.waitForConfigureState(clusterId, 'applied');
+  };
+
+  // Null while the cluster inherits it.
+  backupEnabledOnCluster = async (clusterId: string) => {
+    const setting = (await this.adminSettings(clusterId)).find(({ key }) => key === backupEnabledKey);
+
+    return setting?.source === 'OM_SETTING_SOURCE_CLUSTER' ? setting.value === true : null;
+  };
+
+  // The latest 100, newest first.
+  backups = async (clusterId: string) =>
+    (
+      await this.getJson<{ backups?: Backup[] }>(
+        `${apiEndpoints.operations.clusters}/${clusterId}/backups?page_size=100`,
+      )
+    ).backups ?? [];
+
   // A cluster's effective storage, or the global one without a cluster.
   backupStorage = async (clusterId?: string) => {
-    const { settings = [] } = await this.getJson<{ settings?: OmSetting[] }>(
-      `${apiEndpoints.operations.adminSettings}${clusterId ? `?cluster_id=${clusterId}` : ''}`,
-    );
+    const settings = await this.adminSettings(clusterId);
     const setting = settings.find(({ key }) => key === backupStorageKey);
 
     return {
@@ -243,14 +311,21 @@ export default class OperationsApi {
     return { message: body.message ?? '', operationId: body.operation_id ?? '', status: response.status() };
   };
 
+  // PMM still says `applied` after an abandoned configure that had reached PBM. A cancelled one changes neither.
+  configureAbandoned = async (clusterId: string) => {
+    const [latest] = (await this.operations(clusterId))
+      .filter(({ kind, status }) => kind === 'pbm.configure' && status !== 'cancelled')
+      .toSorted((a, b) => b.created_at.localeCompare(a.created_at));
+
+    return latest?.status === 'abandoned';
+  };
+
   configurePbm = async (clusterId: string) => {
-    const call = await this.request.post(`${apiEndpoints.operations.clusters}/${clusterId}:configurePbm`, {
-      data: {},
-    });
+    const call = await this.clusterCall(clusterId, 'configurePbm');
 
-    expect(call.status(), `configuring PBM on ${clusterId}: ${await call.text()}`).toEqual(200);
+    expect(call.status, `configuring PBM on ${clusterId}: ${call.message}`).toEqual(200);
 
-    return ((await call.json()) as { operation_id: string }).operation_id;
+    return call.operationId;
   };
 
   configurePlan = async (operationId: string) =>
@@ -279,6 +354,39 @@ export default class OperationsApi {
         `confirm operation ${operationId}: ${response.status()} ${message ?? ''}`,
       ).toBe(true);
       operation = await this.waitForOperation(operationId, ['awaiting_confirmation', 'succeeded'], timeout);
+    }
+  };
+
+  // Deletes only the backups named or taken by the operations given. PMM reads PBM's list every five minutes, and
+  // refuses to delete a backup still running at its last read or not seen since the last configure.
+  deleteBackups = async (clusterId: string, { names, operationIds }: OperationsMadeBackups) => {
+    await expect
+      .poll(async () => (await this.backups(clusterId)).map(({ name }) => name), {
+        intervals: [Timeouts.TEN_SECONDS],
+        message: `the backups PMM lists of cluster ${clusterId}`,
+        timeout: Timeouts.FIFTEEN_MINUTES,
+      })
+      .toEqual(expect.arrayContaining(names));
+
+    for (const { backup_id, name } of (await this.backups(clusterId)).filter(
+      (backup) =>
+        names.includes(backup.name) || (backup.operation_id && operationIds.includes(backup.operation_id)),
+    )) {
+      let operationId = '';
+
+      await expect(async () => {
+        const response = await this.request.delete(`${apiEndpoints.operations.backups}/${backup_id}`);
+
+        expect(response.status(), `deleting backup ${name}: ${await response.text()}`).toEqual(200);
+        operationId = ((await response.json()) as { operation_id: string }).operation_id;
+      }).toPass({ intervals: [Timeouts.FIFTEEN_SECONDS], timeout: Timeouts.FIFTEEN_MINUTES });
+      await this.waitForOperation(operationId, ['succeeded'], Timeouts.TEN_MINUTES);
+    }
+  };
+
+  ensurePbm = async (clusterId: string) => {
+    if (!(await this.pbmSummary(clusterId)).installed_by_operations) {
+      await this.waitForOperation(await this.installPbm(clusterId), ['succeeded'], Timeouts.TEN_MINUTES);
     }
   };
 
@@ -416,17 +524,17 @@ export default class OperationsApi {
           name: cluster.name,
           os: [...new Set(memberHosts.map((host) => host.observed?.os_id ?? null))].join(' ') || null,
         };
+        const open = operations
+          .filter(
+            ({ cluster_id, status }) => cluster_id === clusterId && !closedOperationStatuses.has(status),
+          )
+          .map(({ id, kind, status }) => `${kind} ${id} ${status}`);
 
         return {
           cluster: pbmCluster,
           free:
-            summary?.state === 'not_installed' &&
-            !summary.backup_owner &&
-            !summary.installed_by_operations &&
-            !operations.some(
-              (operation) =>
-                operation.cluster_id === clusterId && !closedOperationStatuses.has(operation.status),
-            ),
+            summary?.state === 'not_installed' && !summary.backup_owner && !summary.installed_by_operations,
+          open,
         };
       });
   };
@@ -476,25 +584,11 @@ export default class OperationsApi {
     return summary as PbmSummary;
   };
 
-  // PMM's PBM on the cluster, applying the storage captured for it: cluster scope, or global for an inheriting one.
-  readyForConfigure = async ({ clusterId, scope, storage }: OperationsPbmStorageCluster) => {
-    const storageScope = scope === 'cluster' ? clusterId : undefined;
-
-    await this.settleOperations(clusterId);
-
-    if (!(await this.pbmSummary(clusterId)).installed_by_operations) {
-      await this.waitForOperation(await this.installPbm(clusterId), ['succeeded'], Timeouts.TEN_MINUTES);
-    }
-    if (!isDeepStrictEqual((await this.backupStorage(storageScope)).storage, storage)) {
-      const operationId = await this.saveBackupStorage(storage, storageScope);
-
-      if (operationId) await this.confirmOperation(operationId, Timeouts.FIVE_MINUTES);
-    }
-    if ((await this.pbmSummary(clusterId)).configure?.state === 'pending_apply') {
-      await this.confirmOperation(await this.configurePbm(clusterId), Timeouts.FIVE_MINUTES);
-    }
-
-    await this.waitForConfigureState(clusterId, 'applied');
+  // PMM's PBM on the cluster applying the storage captured for it, whatever a test left open or changed.
+  readyForConfigure = async (cluster: OperationsPbmStorageCluster) => {
+    await this.restoreGlobalStorage(cluster);
+    await this.settleOperations(cluster.clusterId);
+    await this.applyBackupStorage(cluster);
   };
 
   // A configure check reuses the members' facts for five minutes, so one failed on a key file keeps failing after the
@@ -527,6 +621,13 @@ export default class OperationsApi {
     return await this.getSetting(key);
   };
 
+  // Global settings hold for other clusters too and need no operation, so they go back before anything else.
+  restoreGlobalStorage = async ({ scope, storage }: OperationsPbmStorageCluster) => {
+    if (scope === 'global' && !isDeepStrictEqual((await this.backupStorage()).storage, storage)) {
+      await this.saveBackupStorage(storage);
+    }
+  };
+
   // A removed host comes back with the next full scan while PMM still has its node.
   restoreHost = async (nodeId: string) => {
     const response = await this.request.get(`${apiEndpoints.operations.hosts}/${nodeId}`);
@@ -550,6 +651,19 @@ export default class OperationsApi {
     return ((await response.json()) as { operation_id?: string }).operation_id ?? '';
   };
 
+  // Null removes the cluster's own value, so it inherits again.
+  setBackupEnabled = async (clusterId: string, enabled: boolean | null) => {
+    const { settings } = apiEndpoints.operations;
+    const response =
+      enabled === null
+        ? await this.request.delete(`${settings}/overrides/${backupEnabledKey}?cluster_id=${clusterId}`)
+        : await this.request.put(settings, {
+            data: { cluster_id: clusterId, values: { [backupEnabledKey]: enabled } },
+          });
+
+    expect(response.status(), `setting ${backupEnabledKey}: ${await response.text()}`).toEqual(200);
+  };
+
   settleCluster = async (clusterId: string) => {
     await this.settleOperations(clusterId);
 
@@ -563,16 +677,14 @@ export default class OperationsApi {
     return await this.waitForPbmState(clusterId, ['not_installed'], '');
   };
 
-  // Cancels a release, cluster uninstall or PBM configure, never confirms one.
+  // Cancels a release, cluster uninstall, PBM configure, backup or backup delete, never confirms one; one that runs
+  // already is waited out.
   settleOperations = async (clusterId: string) => {
     await expect(async () => {
       for (const operation of (await this.operations(clusterId)).filter(
         ({ status }) => !closedOperationStatuses.has(status),
       )) {
-        if (
-          (clusterTeardownKinds.has(operation.kind) || operation.kind === 'pbm.configure') &&
-          pendingOperationStatuses.has(operation.status)
-        ) {
+        if (cancelledKinds.has(operation.kind) && pendingOperationStatuses.has(operation.status)) {
           await this.operationAction(operation, 'cancel');
         }
         if (pbmKinds.has(operation.kind) && operation.status === 'failed') {
@@ -693,6 +805,15 @@ export default class OperationsApi {
     ((await this.operation(operationId)).steps ?? [])
       .filter((candidate) => candidate.step === step)
       .map(({ status }) => status);
+
+  // A cluster's storage path is fixed once its first backup started, and stays so when the backups are deleted.
+  storagePathFixed = async (clusterId: string) => {
+    for (const { id } of (await this.operations(clusterId)).filter(({ kind }) => kind === 'backup.run')) {
+      if ((await this.stepStatuses(id, 'backup_start')).includes('succeeded')) return true;
+    }
+
+    return false;
+  };
 
   topologyClusters = async () => {
     const { environments = [] } = await this.getJson<{ environments?: { clusters?: TopologyCluster[] }[] }>(

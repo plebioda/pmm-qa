@@ -81,6 +81,7 @@ const apiEndpoints = {
   operations: {
     adminSettings: '/v1/om/adminSettings',
     backupConfigurePlans: '/v1/om/backupConfigurePlans',
+    backups: '/v1/om/backups',
     backupStorage: '/v1/om/settings/backupStorage',
     bootstrapRuns: '/v1/om/inventory/bootstrap-runs',
     clusters: '/v1/om/clusters',
@@ -91,6 +92,7 @@ const apiEndpoints = {
     pbmSummaries: '/v1/om/clusters/pbmSummaries',
     scans: '/v1/om/inventory/runs',
     services: '/v1/om/inventory/services',
+    settings: '/v1/om/settings',
     topology: '/v1/om/topology',
   },
   platform: {

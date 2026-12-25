@@ -111,6 +111,22 @@ back the storage it changed (at the cluster or global scope) and applies it agai
 by its group with `chmod` and sets mode 0600 back, never reading or rewriting the file. Two tests wait over five minutes
 for the members' check to age, so they are `@slow`. The test of typed storage keys skips unless PMM allows storage keys
 typed into it (the `backup.storage.credentials` setting).
+One test runs once for a replica set PMM never backed up and once for one it has: PMM fixes a cluster's storage path at
+its first backup, so the same change moves the path of the first only, and the row with no such replica set skips.
+
+The backup tests (also `@backup`) need the same replica sets, one with its own storage and one that inherits the global
+one. They switch backup on for the cluster (`backup.enabled`), take logical backups through Operations and one with the
+`pbm` command, and delete them again. `afterEach` puts the switch and the storage back, then deletes through PMM only the
+backups the test recorded as its own; it goes on after a step that fails, reports each failure as it happens, and names any
+other backup PBM lists since without touching it. The one thing a backup leaves behind is the storage path PMM fixed for
+the cluster. `pbm` runs inside a member's container, which reads the connection string of its own pbm-agent into the
+command's environment; the runner never sees it. PMM reads PBM's list every five minutes, so the test of a backup made
+with `pbm` is `@slow`.
+
+The configuration and backup tests skip a replica set with an operation open, so they never cancel or take over one
+someone else started. When nothing else rules it out, the skip names the replica set and the operation.
+The storage path must not overlap a path any other cluster of the same PMM has or had: PMM then
+applies no storage and deletes no backup it did not take, and the tests skip.
 
 PMM-T1482 (`@ia`) needs the `webhookd` container on the `pmm-qa` network beside PMM Server.
 It sits behind the `webhookd` compose profile, so a plain `docker compose up -d` skips it;

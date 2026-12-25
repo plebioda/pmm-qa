@@ -1,8 +1,12 @@
 import BasePage from '@pages/base.page';
 import { tableDataRows } from '@helpers/tableLocators';
+import { Timeouts } from '@helpers/timeouts';
+import { OperationsBackupStorage } from '@interfaces/operations';
 
 export type PbmAction =
+  | 'Back up now'
   | 'Configure PBM'
+  | 'Delete backup'
   | 'Install PBM'
   | 'Resume PBM configuration'
   | 'Resume PBM install'
@@ -13,13 +17,16 @@ type BackupSettingsInput = 'Access key ID' | 'Bucket' | 'Path template' | 'Secre
 type PbmDialogButton =
   | 'Abandon'
   | 'Approve and apply'
+  | 'Back up now'
   | 'Cancel change'
   | 'Close'
   | 'Confirm abandon'
+  | 'Delete backup'
   | 'Install PBM'
   | 'Resume'
   | 'Review'
   | 'Save'
+  | 'Show backup'
   | 'Show the operation'
   | 'Uninstall PBM';
 type PbmConfigureStep =
@@ -27,6 +34,13 @@ type PbmConfigureStep =
 
 export default class OperationsFleetPage extends BasePage {
   readonly url = 'pmm-ui/operations';
+  readonly backupCells = {
+    done: 'Done',
+    foundInStorage: 'Found in storage',
+    logical: 'Logical',
+    size: /^\d+(\.\d+)? ([KMGT]i)?B$/,
+    takenByPmm: 'PMM',
+  };
   readonly backupSettingsTexts = {
     readOnlyStorage: 'Storage: set (cluster); details are for admins',
     saveRefused: (message: string) => `Could not save the storage: ${message}`,
@@ -37,6 +51,27 @@ export default class OperationsFleetPage extends BasePage {
     configured: 'Configured',
     installed: /^(Configured|Not configured)$/,
     noAgent: 'No agent',
+  };
+  readonly backupTexts = {
+    agentsReady: (count: number) => `Backup agents: ${count} of ${count} ready at PMM's last read`,
+    backingUp: 'PMM is backing up this cluster. Another backup operation can start once it ends.',
+    deleted: (backupName: string) => `Backup ${backupName} is deleted.`,
+    done: (clusterName: string) =>
+      `The backup of ${clusterName} is done. The list of backups shows its size and any warnings.`,
+    foundWarning:
+      'PMM did not take this backup. It may belong to another cluster: PMM cannot see every storage that clusters share. Delete it only if you know whose it is.',
+    kept: 'Kept: until you delete it',
+    notApplied: "This cluster's backup settings are not applied to PBM yet. Apply them first.",
+    notEnabled: 'Backup is not enabled for this cluster. Turn it on in its backup settings.',
+    running:
+      'A running backup cannot be stopped from PMM yet; PBM finishes it. You can close this dialog, and PMM goes on watching.',
+    stepsDone: '4 of 4 steps done.',
+    storage: ({ s3, type }: OperationsBackupStorage) =>
+      type === 's3'
+        ? `Storage: S3 bucket ${s3?.bucket}`
+        : `Storage: S3-compatible bucket ${s3?.bucket} at ${s3?.endpoint}`,
+    takenByPmm: 'Taken by: PMM',
+    takenOutsidePmm: 'Taken by: not PMM, found in the storage',
   };
   readonly clusterTypeLabels = { replicaset: 'Replica set', sharded: 'Sharded', standalone: 'Standalone' };
   readonly configureDiff = {
@@ -65,8 +100,11 @@ export default class OperationsFleetPage extends BasePage {
     'Not applicable — only a secondary trails the primary, so a primary, a standalone, a router and a single-member set have no replication lag';
   readonly notManagedBackup = 'Not managed — Operations reads backup state only for the clusters it manages';
   readonly pbmDialogTitles = {
+    backups: (clusterName: string) => `Backups of ${clusterName}`,
     configure: (clusterName: string) => `Configure PBM on ${clusterName}`,
+    deleteBackup: (clusterName: string) => `Delete a backup of ${clusterName}`,
     install: (clusterName: string) => `Install PBM on ${clusterName}`,
+    runBackup: (clusterName: string) => `Back up ${clusterName}`,
     settings: (clusterName: string) => `Backup settings for ${clusterName}`,
     uninstall: (clusterName: string) => `Uninstall PBM from ${clusterName}`,
   };
@@ -82,10 +120,13 @@ export default class OperationsFleetPage extends BasePage {
       check: 'PBM stores the new configuration and then checks the storage from every backup agent.',
       location:
         'Backups in the previous storage stay there; PMM lists them again only when that storage is configured again.',
+      pathFixed:
+        'The storage path of this cluster was fixed at its first backup; the path template and a rename do not change it.',
     },
     configureNoChange:
       "PBM's configuration stays the same; applying it again checks the storage from every backup agent.",
-    configureNotFinished: 'Configuring PBM did not finish. Resume to run it again.',
+    configureNotSent:
+      "Configuring PBM did not finish, and PBM's configuration on this cluster was not changed. Resume to run it again.",
     configureStale:
       'The backup settings changed since this was proposed. Cancel it, then configure PBM again.',
     configureStepsDone: '3 of 3 steps done.',
@@ -117,10 +158,30 @@ export default class OperationsFleetPage extends BasePage {
   builders = {
     backupActionsButton: (clusterName: string) =>
       this.page.getByRole('button', { exact: true, name: `Backup actions for ${clusterName}` }),
+    backupCell: (clusterName: string, backupName: string, text: RegExp | string) =>
+      this.builders.backupRow(clusterName, backupName).getByRole('cell', { exact: true, name: text }),
+    backupFoundWarning: (title: string) =>
+      this.builders.pbmDialog(title).getByTestId('om-backup-found-warning'),
+    backupMenuButton: (backupName: string) =>
+      this.page.getByRole('button', { exact: true, name: `Actions for backup ${backupName}` }),
+    backupOpenOperation: (title: string) =>
+      this.builders.pbmDialog(title).getByTestId('om-backup-open-operation'),
+    backupRefusal: (title: string) => this.builders.pbmDialog(title).getByTestId('om-backup-refusal'),
+    backupRow: (clusterName: string, backupName: string) =>
+      this.builders
+        .pbmDialog(this.pbmDialogTitles.backups(clusterName))
+        .getByRole('row')
+        .filter({ has: this.page.getByText(backupName, { exact: true }) }),
+    backupsButton: (clusterName: string) =>
+      this.builders
+        .managedClusterRow(clusterName)
+        .getByRole('button', { name: this.pbmDialogTitles.backups(clusterName) }),
     backupSettingsButton: (clusterName: string) =>
       this.page.getByRole('button', { exact: true, name: `Backup settings for ${clusterName}` }),
     backupState: (clusterName: string) =>
       this.builders.managedClusterRow(clusterName).getByTestId('om-pbm-state'),
+    backupWarnings: (clusterName: string, backupName: string) =>
+      this.builders.backupRow(clusterName, backupName).getByRole('img'),
     clusterCell: (clusterName: string, type: string, text: string) =>
       this.page
         .getByRole('row')
@@ -153,6 +214,8 @@ export default class OperationsFleetPage extends BasePage {
         .getByRole('row')
         .filter({ hasNot: this.page.getByRole('columnheader') })
         .getByRole('cell'),
+    pbmConfigureImpact: (title: string) =>
+      this.builders.pbmDialog(title).getByTestId('om-pbm-configure-impact').getByRole('paragraph'),
     pbmConfigureStep: (title: string, step: PbmConfigureStep, status: string) =>
       this.builders.pbmDialog(title).getByLabel(`${step}: ${status}`, { exact: true }),
     pbmDialog: (title: string) => this.page.getByRole('dialog', { exact: true, name: title }),
@@ -213,6 +276,11 @@ export default class OperationsFleetPage extends BasePage {
     fleetUpdated: this.page.getByText('Fleet updated', { exact: true }),
   };
 
+  openBackupDelete = async (backupName: string) => {
+    await this.builders.backupMenuButton(backupName).click();
+    await this.builders.pbmAction('Delete backup').click();
+  };
+
   openPbmAction = async (clusterName: string, action: PbmAction) => {
     await this.builders.backupActionsButton(clusterName).click();
     await this.builders.pbmAction(action).click();
@@ -224,5 +292,16 @@ export default class OperationsFleetPage extends BasePage {
     await this.builders.backupSettingsButton(clusterName).click();
     await this.builders.pbmDialogInput(title, input).fill(value);
     await this.builders.pbmDialogButton(title, 'Save').click();
+  };
+
+  // Confirms the open dialog and returns the id of the backup operation PMM starts, empty when it refuses.
+  startBackup = async (clusterName: string) => {
+    const response = this.page.waitForResponse((candidate) => candidate.url().endsWith(':runBackup'), {
+      timeout: Timeouts.ONE_MINUTE,
+    });
+
+    await this.builders.pbmDialogButton(this.pbmDialogTitles.runBackup(clusterName), 'Back up now').click();
+
+    return ((await (await response).json()) as { operation_id?: string }).operation_id ?? '';
   };
 }

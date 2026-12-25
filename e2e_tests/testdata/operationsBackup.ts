@@ -2,6 +2,8 @@ import { PbmHostFacts, PbmStorageKeyFile } from '@helpers/operationsBackup.helpe
 
 export const pbmOperatingSystems = ['ubuntu', 'rocky'];
 
+export const pbmStoragePaths = ['open', 'fixed'] as const;
+
 export const pbmInstalledStates = ['not_configured', 'read'];
 
 export const pbmStorageKeyFileModes = { readableByGroup: '640', rootOnly: '600' };

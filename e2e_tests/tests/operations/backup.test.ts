@@ -8,6 +8,7 @@ import {
   pbmInstalledStates,
   pbmOperatingSystems,
   pbmStorageKeyFileModes,
+  pbmStoragePaths,
 } from '@testdata/operationsBackup';
 
 pmmTest.beforeEach(async ({ grafanaHelper }) => {
@@ -386,110 +387,124 @@ pmmTest.describe('PBM on a managed replica set', () => {
 });
 
 pmmTest.describe('PBM configuration on a managed replica set', () => {
+  pmmTest.describe.configure({ timeout: Timeouts.THIRTY_MINUTES });
+
   pmmTest.afterEach(async ({ operationsAdminApi, operationsPbmStorageCluster }) => {
     await operationsAdminApi.readyForConfigure(operationsPbmStorageCluster);
   });
 
-  pmmTest(
-    "PMM-T00035 - Verify an admin changes a cluster's backup storage from Fleet, approves the PBM change and PBM takes it @backup",
-    async ({
-      operationsApi,
-      operationsBackupHelper,
-      operationsFleetPage,
-      operationsPbmStorageCluster,
-      page,
-    }) => {
-      pmmTest.setTimeout(Timeouts.THIRTY_MINUTES);
+  for (const storagePath of pbmStoragePaths) {
+    pmmTest.describe(`with its storage path ${storagePath}`, () => {
+      pmmTest.use({ operationsPbmStoragePath: storagePath });
 
-      const { clusterId, members, name, storage } = operationsPbmStorageCluster;
-      const configureTitle = operationsFleetPage.pbmDialogTitles.configure(name);
-      const pathTemplate = `e2e-${Date.now().toString(36)}/{cluster_id}`;
-      const keyFiles = members.map(({ container }) =>
-        operationsBackupHelper.storageKeyFile(String(container)),
+      pmmTest(
+        `PMM-T00035 - Verify an admin changes a cluster's backup storage from Fleet, approves the PBM change and PBM takes it @backup | ${storagePath}`,
+        async ({
+          operationsApi,
+          operationsBackupHelper,
+          operationsFleetPage,
+          operationsPbmStorageCluster,
+          page,
+        }) => {
+          const { clusterId, members, name, storage } = operationsPbmStorageCluster;
+          const pathOpen = storagePath === 'open';
+          const configureTitle = operationsFleetPage.pbmDialogTitles.configure(name);
+          const pathTemplate = `e2e-${Date.now().toString(36)}/{cluster_id}`;
+          const keyFiles = members.map(({ container }) =>
+            operationsBackupHelper.storageKeyFile(String(container)),
+          );
+
+          await page.goto(operationsFleetPage.url);
+          await operationsFleetPage.saveBackupSetting(name, 'Path template', pathTemplate);
+
+          await pmmTest.step(
+            'Verify the review shows whether the path changes and what applying it does',
+            async () => {
+              await expect(
+                operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Approve and apply'),
+              ).toBeEnabled({
+                timeout: Timeouts.TWO_MINUTES,
+              });
+
+              const { changes = [] } = await operationsApi.configurePlan(
+                (await operationsApi.latestOperation(clusterId, 'pbm.configure')).id,
+              );
+
+              expect(changes, `the PBM changes proposed for ${name}`).toHaveLength(pathOpen ? 1 : 0);
+              await expect(operationsFleetPage.builders.pbmConfigureDiffCells(configureTitle)).toHaveText(
+                pathOpen
+                  ? [
+                      operationsFleetPage.configureDiff.prefix,
+                      JSON.parse(changes[0].old_value),
+                      pathTemplate.replace('{cluster_id}', clusterId),
+                    ]
+                  : [],
+              );
+              await expect(
+                operationsFleetPage.builders.pbmDialogText(
+                  configureTitle,
+                  operationsFleetPage.pbmTexts.configureNoChange,
+                ),
+              ).toBeVisible({ visible: !pathOpen });
+              await expect(operationsFleetPage.builders.pbmConfigureImpact(configureTitle)).toHaveText([
+                operationsFleetPage.pbmTexts.configureImpact.check,
+                pathOpen
+                  ? operationsFleetPage.pbmTexts.configureImpact.location
+                  : operationsFleetPage.pbmTexts.configureImpact.pathFixed,
+              ]);
+            },
+          );
+
+          await pmmTest.step('Approve the change and verify every step succeeds', async () => {
+            await operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Approve and apply').click();
+            await expect(
+              operationsFleetPage.builders.pbmDialogText(
+                configureTitle,
+                operationsFleetPage.pbmTexts.configured(name),
+              ),
+            ).toBeVisible({ timeout: Timeouts.FIVE_MINUTES });
+            await expect(
+              operationsFleetPage.builders.pbmDialogText(
+                configureTitle,
+                operationsFleetPage.pbmTexts.configureStepsDone,
+              ),
+            ).toBeVisible();
+
+            for (const step of operationsFleetPage.configureSteps) {
+              await expect(
+                operationsFleetPage.builders.pbmConfigureStep(
+                  configureTitle,
+                  step,
+                  operationsFleetPage.stepStatuses.succeeded,
+                ),
+              ).toBeVisible();
+            }
+          });
+
+          await pmmTest.step('Verify the Backup column, the settings and the key files', async () => {
+            await operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Close').click();
+            await expect(operationsFleetPage.builders.backupState(name)).toHaveText(
+              operationsFleetPage.backupStates.configured,
+            );
+            await expect(operationsFleetPage.builders.configureState(name)).toBeHidden({
+              timeout: Timeouts.ONE_MINUTE,
+            });
+            expect(
+              (await operationsApi.backupStorage(clusterId)).storage,
+              `the backup storage of ${name}`,
+            ).toEqual({
+              ...storage,
+              path_template: pathTemplate,
+            });
+            expect(
+              members.map(({ container }) => operationsBackupHelper.storageKeyFile(String(container))),
+              'the storage key files',
+            ).toEqual(keyFiles);
+          });
+        },
       );
-
-      await page.goto(operationsFleetPage.url);
-      await operationsFleetPage.saveBackupSetting(name, 'Path template', pathTemplate);
-
-      await pmmTest.step('Verify the review shows the new prefix and what applying it does', async () => {
-        await expect(
-          operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Approve and apply'),
-        ).toBeEnabled({
-          timeout: Timeouts.TWO_MINUTES,
-        });
-
-        const { changes = [] } = await operationsApi.configurePlan(
-          (await operationsApi.latestOperation(clusterId, 'pbm.configure')).id,
-        );
-
-        expect(changes, `the PBM changes proposed for ${name}`).toHaveLength(1);
-        await expect(operationsFleetPage.builders.pbmConfigureDiffCells(configureTitle)).toHaveText([
-          operationsFleetPage.configureDiff.prefix,
-          JSON.parse(changes[0].old_value),
-          pathTemplate.replace('{cluster_id}', clusterId),
-        ]);
-        await expect(
-          operationsFleetPage.builders.pbmDialogText(
-            configureTitle,
-            operationsFleetPage.pbmTexts.configureImpact.check,
-          ),
-        ).toBeVisible();
-        await expect(
-          operationsFleetPage.builders.pbmDialogText(
-            configureTitle,
-            operationsFleetPage.pbmTexts.configureImpact.location,
-          ),
-        ).toBeVisible();
-      });
-
-      await pmmTest.step('Approve the change and verify every step succeeds', async () => {
-        await operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Approve and apply').click();
-        await expect(
-          operationsFleetPage.builders.pbmDialogText(
-            configureTitle,
-            operationsFleetPage.pbmTexts.configured(name),
-          ),
-        ).toBeVisible({ timeout: Timeouts.FIVE_MINUTES });
-        await expect(
-          operationsFleetPage.builders.pbmDialogText(
-            configureTitle,
-            operationsFleetPage.pbmTexts.configureStepsDone,
-          ),
-        ).toBeVisible();
-
-        for (const step of operationsFleetPage.configureSteps) {
-          await expect(
-            operationsFleetPage.builders.pbmConfigureStep(
-              configureTitle,
-              step,
-              operationsFleetPage.stepStatuses.succeeded,
-            ),
-          ).toBeVisible();
-        }
-      });
-
-      await pmmTest.step('Verify the Backup column, the settings and the key files', async () => {
-        await operationsFleetPage.builders.pbmDialogButton(configureTitle, 'Close').click();
-        await expect(operationsFleetPage.builders.backupState(name)).toHaveText(
-          operationsFleetPage.backupStates.configured,
-        );
-        await expect(operationsFleetPage.builders.configureState(name)).toBeHidden({
-          timeout: Timeouts.ONE_MINUTE,
-        });
-        expect(
-          (await operationsApi.backupStorage(clusterId)).storage,
-          `the backup storage of ${name}`,
-        ).toEqual({
-          ...storage,
-          path_template: pathTemplate,
-        });
-        expect(
-          members.map(({ container }) => operationsBackupHelper.storageKeyFile(String(container))),
-          'the storage key files',
-        ).toEqual(keyFiles);
-      });
-    },
-  );
+    });
+  }
 
   pmmTest(
     'PMM-T00036 - Verify cancelling a proposed backup storage change leaves the settings and PBM as they were @backup',
@@ -540,8 +555,6 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
   pmmTest(
     'PMM-T00037 - Verify approving a PBM change whose member check is over five minutes old returns it to checking and approves it after a fresh check @backup @slow',
     async ({ operationsFleetPage, operationsPbmStorageCluster, page }) => {
-      pmmTest.setTimeout(Timeouts.THIRTY_MINUTES);
-
       const { name } = operationsPbmStorageCluster;
       const configureTitle = operationsFleetPage.pbmDialogTitles.configure(name);
 
@@ -676,6 +689,12 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
           (await operationsApi.latestOperation(clusterId, 'pbm.configure')).id,
           Timeouts.FIVE_MINUTES,
         );
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(
+            configureTitle,
+            operationsFleetPage.pbmTexts.configured(name),
+          ),
+        ).toBeVisible({ timeout: Timeouts.ONE_MINUTE });
         await operationsApi.waitForConfigureState(clusterId, 'applied');
       });
 
@@ -713,8 +732,6 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
         operationsPbmStorageCluster,
         page,
       }) => {
-        pmmTest.setTimeout(Timeouts.THIRTY_MINUTES);
-
         const { clusterId, members, name } = operationsPbmStorageCluster;
         const { container, host } = members[members.length - 1];
         const configureTitle = operationsFleetPage.pbmDialogTitles.configure(name);
@@ -741,7 +758,7 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
               timeout: Timeouts.TWO_MINUTES,
             });
             await expect(operationsFleetPage.builders.pbmDialogAlert(configureTitle)).toContainText(
-              operationsFleetPage.pbmTexts.configureNotFinished,
+              operationsFleetPage.pbmTexts.configureNotSent,
             );
             await expect(operationsFleetPage.builders.pbmDialogFailureCause(configureTitle)).toHaveText(
               operationsFleetPage.pbmTexts.keyFileTooOpen(host),
@@ -843,7 +860,7 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
         await operationsApi.waitForOperation(operationId, ['awaiting_confirmation'], Timeouts.FIVE_MINUTES);
         await operationsApi.saveBackupStorage({
           ...storage,
-          path_template: `e2e-${Date.now().toString(36)}/{cluster_id}`,
+          s3: { ...storage.s3, bucket: `${storage.s3?.bucket}-stale-${Date.now().toString(36)}` },
         });
 
         await pmmTest.step('Verify the review says the change is stale and cannot be approved', async () => {
@@ -936,6 +953,8 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
 
 for (const role of ['Viewer', 'Editor'] as const) {
   pmmTest.describe(`PBM configuration as ${role}`, () => {
+    pmmTest.describe.configure({ timeout: Timeouts.THIRTY_MINUTES });
+
     const user = {
       password: `${role}-pw-12345`,
       username: `operations-backup-configure-${role.toLowerCase()}`,
@@ -949,13 +968,17 @@ for (const role of ['Viewer', 'Editor'] as const) {
     });
 
     pmmTest.afterEach(async ({ grafanaHelper, operationsAdminApi, operationsPbmStorageCluster }) => {
-      for (const { id } of (await grafanaHelper.listUsers()).users.filter(
-        ({ login }) => login === user.username,
-      )) {
-        expect((await grafanaHelper.deleteUser(id)).status(), `Delete user ${user.username}`).toEqual(200);
+      try {
+        await operationsAdminApi.readyForConfigure(operationsPbmStorageCluster);
+      } finally {
+        for (const { id } of (await grafanaHelper.listUsers()).users.filter(
+          ({ login }) => login === user.username,
+        )) {
+          expect
+            .soft((await grafanaHelper.deleteUser(id)).status(), `Delete user ${user.username}`)
+            .toEqual(200);
+        }
       }
-
-      await operationsAdminApi.readyForConfigure(operationsPbmStorageCluster);
     });
 
     pmmTest(
@@ -1016,3 +1039,386 @@ for (const role of ['Viewer', 'Editor'] as const) {
     );
   });
 }
+
+pmmTest.describe('Backups of a managed replica set', () => {
+  pmmTest.describe.configure({ timeout: Timeouts.THIRTY_MINUTES });
+
+  pmmTest.afterEach(async ({ operationsAdminApi, operationsBackupCluster, operationsBackupHelper }) => {
+    const { before, clusterId, enabled, made, members, name } = operationsBackupCluster;
+    const added = () =>
+      operationsBackupHelper
+        .pbmBackups(String(members[0].container))
+        .map((backup) => backup.name)
+        .filter((backupName) => !before.backups.some((backup) => backup.name === backupName));
+    const steps: [string, () => Promise<void>][] = [
+      ['the backup switch', async () => await operationsAdminApi.setBackupEnabled(clusterId, enabled)],
+      [
+        'the global storage',
+        async () => await operationsAdminApi.restoreGlobalStorage(operationsBackupCluster),
+      ],
+      ['the open operations', async () => await operationsAdminApi.settleOperations(clusterId)],
+      [
+        'the storage PBM uses',
+        async () => await operationsAdminApi.applyBackupStorage(operationsBackupCluster),
+      ],
+      [
+        'the backups taken by PMM',
+        async () =>
+          await operationsAdminApi.deleteBackups(clusterId, {
+            names: [],
+            operationIds: made.operationIds.filter((id) => !before.operationIds.includes(id)),
+          }),
+      ],
+      [
+        'the backups made with pbm',
+        async () => {
+          const left = added();
+
+          await operationsAdminApi.deleteBackups(clusterId, {
+            names: made.names.filter((backupName) => left.includes(backupName)),
+            operationIds: [],
+          });
+        },
+      ],
+      [
+        'the backups PBM lists',
+        async () => expect(added(), 'backups PBM lists that were not there before the test').toEqual([]),
+      ],
+    ];
+
+    for (const [step, restore] of steps) {
+      const failure = await pmmTest.step(`Clean up ${step}`, restore).then(() => '', String);
+
+      expect.soft(failure, `cleaning up ${step} of ${name}`).toEqual('');
+    }
+  });
+
+  pmmTest(
+    'PMM-T00044 - Verify an admin takes a backup from Fleet, follows it after closing its dialog, finds it in the list and deletes it @backup',
+    async ({ operationsApi, operationsBackupCluster, operationsBackupHelper, operationsFleetPage, page }) => {
+      const { before, clusterId, made, members, name, storage } = operationsBackupCluster;
+      const container = String(members[0].container);
+      const backupsTitle = operationsFleetPage.pbmDialogTitles.backups(name);
+      const deleteTitle = operationsFleetPage.pbmDialogTitles.deleteBackup(name);
+      const runTitle = operationsFleetPage.pbmDialogTitles.runBackup(name);
+      let operationId = '';
+
+      await page.goto(operationsFleetPage.url);
+
+      await pmmTest.step('Start a backup from the backup menu', async () => {
+        await operationsFleetPage.openPbmAction(name, 'Back up now');
+
+        for (const fact of [
+          operationsFleetPage.backupTexts.storage(storage),
+          operationsFleetPage.backupTexts.agentsReady(members.length),
+          operationsFleetPage.backupTexts.kept,
+        ]) {
+          await expect(operationsFleetPage.builders.pbmDialogText(runTitle, fact)).toBeVisible();
+        }
+
+        operationId = await operationsFleetPage.startBackup(name);
+        made.operationIds.push(operationId);
+        expect(
+          ['', ...before.operationIds],
+          `backing up ${name} starts an operation of its own`,
+        ).not.toContain(operationId);
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(runTitle, operationsFleetPage.backupTexts.running),
+        ).toBeVisible({ timeout: Timeouts.TWO_MINUTES });
+      });
+
+      await pmmTest.step('Verify PMM starts no second operation while the backup runs', async () => {
+        const again = await operationsApi.clusterCall(clusterId, 'runBackup');
+
+        made.operationIds.push(again.operationId);
+        expect(again, `backing up ${name} again returns the open backup`).toEqual({
+          message: '',
+          operationId,
+          status: 200,
+        });
+
+        for (const action of [
+          'configurePbm',
+          'installPbm',
+          'uninstallPbm',
+          'release',
+          'uninstall',
+        ] as const) {
+          expect(
+            await operationsApi.clusterCall(clusterId, action),
+            `${action} ${name} while a backup runs`,
+          ).toEqual({
+            message: `cluster ${clusterId} is busy with backup.run operation ${operationId}`,
+            operationId: '',
+            status: 400,
+          });
+        }
+      });
+
+      await pmmTest.step('Close the dialog and follow the backup from the list to its end', async () => {
+        await operationsFleetPage.builders.pbmDialogButton(runTitle, 'Close').click();
+        await operationsFleetPage.builders.backupsButton(name).click();
+        await expect(operationsFleetPage.builders.backupOpenOperation(backupsTitle)).toContainText(
+          operationsFleetPage.backupTexts.backingUp,
+        );
+        await expect(
+          operationsFleetPage.builders.pbmDialogButton(backupsTitle, 'Back up now'),
+        ).toBeDisabled();
+        await operationsFleetPage.builders.pbmDialogButton(backupsTitle, 'Show backup').click();
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(runTitle, operationsFleetPage.backupTexts.done(name)),
+        ).toBeVisible({ timeout: Timeouts.TEN_MINUTES });
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(runTitle, operationsFleetPage.backupTexts.stepsDone),
+        ).toBeVisible();
+        await operationsFleetPage.builders.pbmDialogButton(runTitle, 'Close').click();
+      });
+
+      const [backup] = (await operationsApi.backups(clusterId)).filter(
+        (candidate) => candidate.operation_id === operationId,
+      );
+
+      await pmmTest.step('Verify the list shows the backup with its facts', async () => {
+        expect(backup, `the backup operation ${operationId} took`).toMatchObject({
+          origin: 'BACKUP_ORIGIN_ON_DEMAND',
+          status: 'BACKUP_STATUS_DONE',
+          type: 'logical',
+        });
+        expect(Number(backup.size_bytes), `the size of backup ${backup.name}`).toBeGreaterThan(0);
+
+        for (const cell of [
+          operationsFleetPage.backupCells.done,
+          operationsFleetPage.backupCells.logical,
+          operationsFleetPage.backupCells.size,
+          operationsFleetPage.backupCells.takenByPmm,
+        ]) {
+          await expect(operationsFleetPage.builders.backupCell(name, backup.name, cell)).toBeVisible();
+        }
+
+        await expect(operationsFleetPage.builders.backupWarnings(name, backup.name)).toHaveCount(
+          backup.warnings?.length ?? 0,
+        );
+        expect(operationsBackupHelper.pbmBackups(container), `the backups PBM lists of ${name}`).toEqual([
+          ...before.backups,
+          { name: backup.name, status: 'done' },
+        ]);
+      });
+
+      await pmmTest.step('Delete the backup and verify neither PMM nor PBM lists it', async () => {
+        await operationsFleetPage.openBackupDelete(backup.name);
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(deleteTitle, operationsFleetPage.backupTexts.takenByPmm),
+        ).toBeVisible();
+        await expect(operationsFleetPage.builders.backupFoundWarning(deleteTitle)).toBeHidden();
+        await operationsFleetPage.builders.pbmDialogButton(deleteTitle, 'Delete backup').click();
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(
+            deleteTitle,
+            operationsFleetPage.backupTexts.deleted(backup.name),
+          ),
+        ).toBeVisible({ timeout: Timeouts.FIVE_MINUTES });
+        await operationsFleetPage.builders.pbmDialogButton(deleteTitle, 'Close').click();
+        await expect(operationsFleetPage.builders.pbmDialog(backupsTitle)).toBeVisible();
+        await expect(operationsFleetPage.builders.backupRow(name, backup.name)).toBeHidden({
+          timeout: Timeouts.ONE_MINUTE,
+        });
+        expect(operationsBackupHelper.pbmBackups(container), `the backups PBM lists of ${name}`).toEqual(
+          before.backups,
+        );
+      });
+    },
+  );
+
+  pmmTest(
+    'PMM-T00045 - Verify a backup made with the pbm command shows as found in the storage and its delete warns before removing it @backup @slow',
+    async ({ operationsApi, operationsBackupCluster, operationsBackupHelper, operationsFleetPage, page }) => {
+      pmmTest.setTimeout(Timeouts.SIXTY_MINUTES);
+
+      const { before, clusterId, made, members, name } = operationsBackupCluster;
+      const container = String(members[0].container);
+      const deleteTitle = operationsFleetPage.pbmDialogTitles.deleteBackup(name);
+      const backupName = operationsBackupHelper.takePbmBackup(container, before.backups);
+
+      made.names.push(backupName);
+      await expect
+        .poll(() => operationsBackupHelper.pbmBackups(container), {
+          intervals: [Timeouts.FIVE_SECONDS],
+          message: `the backups PBM lists of ${name}`,
+          timeout: Timeouts.FIVE_MINUTES,
+        })
+        .toEqual([...before.backups, { name: backupName, status: 'done' }]);
+      await expect
+        .poll(
+          async () =>
+            (await operationsApi.backups(clusterId)).find((backup) => backup.name === backupName)?.status,
+          {
+            intervals: [Timeouts.TEN_SECONDS],
+            message: `what PMM knows of backup ${backupName}`,
+            timeout: Timeouts.FIFTEEN_MINUTES,
+          },
+        )
+        .toEqual('BACKUP_STATUS_DONE');
+
+      await pmmTest.step('Verify the list shows the backup as found in the storage', async () => {
+        await page.goto(operationsFleetPage.url);
+        await operationsFleetPage.builders.backupsButton(name).click();
+        await expect(
+          operationsFleetPage.builders.backupCell(
+            name,
+            backupName,
+            operationsFleetPage.backupCells.foundInStorage,
+          ),
+        ).toBeVisible();
+        await expect(
+          operationsFleetPage.builders.backupCell(name, backupName, operationsFleetPage.backupCells.done),
+        ).toBeVisible();
+      });
+
+      await pmmTest.step('Delete the backup past its warning and verify PBM no longer lists it', async () => {
+        await operationsFleetPage.openBackupDelete(backupName);
+        await expect(operationsFleetPage.builders.backupFoundWarning(deleteTitle)).toHaveText(
+          operationsFleetPage.backupTexts.foundWarning,
+        );
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(
+            deleteTitle,
+            operationsFleetPage.backupTexts.takenOutsidePmm,
+          ),
+        ).toBeVisible();
+        await operationsFleetPage.builders.pbmDialogButton(deleteTitle, 'Delete backup').click();
+        await expect(
+          operationsFleetPage.builders.pbmDialogText(
+            deleteTitle,
+            operationsFleetPage.backupTexts.deleted(backupName),
+          ),
+        ).toBeVisible({ timeout: Timeouts.FIVE_MINUTES });
+        expect(operationsBackupHelper.pbmBackups(container), `the backups PBM lists of ${name}`).toEqual(
+          before.backups,
+        );
+      });
+    },
+  );
+
+  pmmTest.describe('as Viewer', () => {
+    const user = { password: 'Viewer-pw-12345', username: 'operations-backup-list-viewer' };
+
+    pmmTest.beforeEach(async ({ grafanaHelper }) => {
+      const { id } = await grafanaHelper.findOrCreateUser(user.username, user.password);
+
+      await grafanaHelper.setRole(id, 'Viewer');
+      await grafanaHelper.authorizeSession(user.username, user.password);
+    });
+
+    pmmTest.afterEach(async ({ grafanaHelper }) => {
+      for (const { id } of (await grafanaHelper.listUsers()).users.filter(
+        ({ login }) => login === user.username,
+      )) {
+        expect((await grafanaHelper.deleteUser(id)).status(), `Delete user ${user.username}`).toEqual(200);
+      }
+    });
+
+    pmmTest(
+      'PMM-T00046 - Verify a Viewer sees the backups of a cluster but can neither take nor delete one @backup',
+      async ({ operationsAdminApi, operationsApi, operationsBackupCluster, operationsFleetPage, page }) => {
+        const { before, clusterId, made, name } = operationsBackupCluster;
+        const { message, operationId } = await operationsAdminApi.clusterCall(clusterId, 'runBackup');
+
+        made.operationIds.push(operationId);
+        expect(
+          ['', ...before.operationIds],
+          `backing up ${name} starts an operation of its own: ${message}`,
+        ).not.toContain(operationId);
+        await operationsAdminApi.waitForOperation(operationId, ['succeeded'], Timeouts.TEN_MINUTES);
+
+        const [backup] = (await operationsApi.backups(clusterId)).filter(
+          (candidate) => candidate.operation_id === operationId,
+        );
+
+        expect(backup, `the backup operation ${operationId} took, read as a Viewer`).toBeDefined();
+
+        await pmmTest.step('Verify the list shows the backup and offers no action', async () => {
+          await page.goto(operationsFleetPage.url);
+          await expect(operationsFleetPage.builders.backupsButton(name)).toBeVisible();
+          await expect(operationsFleetPage.builders.backupActionsButton(name)).toBeHidden();
+          await operationsFleetPage.builders.backupsButton(name).click();
+          await expect(
+            operationsFleetPage.builders.backupCell(name, backup.name, operationsFleetPage.backupCells.done),
+          ).toBeVisible();
+          await expect(operationsFleetPage.builders.backupMenuButton(backup.name)).toBeHidden();
+          await expect(
+            operationsFleetPage.builders.pbmDialogButton(
+              operationsFleetPage.pbmDialogTitles.backups(name),
+              'Back up now',
+            ),
+          ).toBeHidden();
+        });
+
+        await operationsAdminApi.setBackupEnabled(clusterId, false);
+        expect(
+          await operationsApi.adminOnlyBackupCallStatuses(clusterId, backup.backup_id),
+          "what PMM answers a Viewer's backup calls",
+        ).toEqual({ 'back up now': 403, 'delete the backup': 403 });
+      },
+    );
+  });
+
+  pmmTest.describe('that inherits the global storage', () => {
+    pmmTest.use({ operationsPbmStorageScope: 'global' });
+
+    pmmTest(
+      'PMM-T00047 - Verify Back up now is disabled with its reason while backup is off or the storage settings are not applied @backup',
+      async ({ operationsApi, operationsBackupCluster, operationsFleetPage, page }) => {
+        const { clusterId, made, name, storage } = operationsBackupCluster;
+        const backupsTitle = operationsFleetPage.pbmDialogTitles.backups(name);
+
+        await operationsApi.setBackupEnabled(clusterId, false);
+        await page.goto(operationsFleetPage.url);
+
+        await pmmTest.step('Verify a cluster with backup off cannot be backed up', async () => {
+          await operationsFleetPage.builders.backupsButton(name).click();
+          await expect(operationsFleetPage.builders.backupRefusal(backupsTitle)).toHaveText(
+            operationsFleetPage.backupTexts.notEnabled,
+          );
+          await expect(
+            operationsFleetPage.builders.pbmDialogButton(backupsTitle, 'Back up now'),
+          ).toBeDisabled();
+
+          const call = await operationsApi.clusterCall(clusterId, 'runBackup');
+
+          made.operationIds.push(call.operationId);
+          expect(call, `backing up ${name} with backup off`).toEqual({
+            message: `backup is not enabled for cluster ${clusterId}`,
+            operationId: '',
+            status: 400,
+          });
+        });
+
+        await operationsApi.setBackupEnabled(clusterId, true);
+        await operationsApi.saveBackupStorage({
+          ...storage,
+          s3: { ...storage.s3, bucket: `${storage.s3?.bucket}-pending-${Date.now().toString(36)}` },
+        });
+        await operationsApi.waitForConfigureState(clusterId, 'pending_apply');
+
+        await pmmTest.step('Verify a cluster with settings not applied cannot be backed up', async () => {
+          await expect(operationsFleetPage.builders.backupRefusal(backupsTitle)).toHaveText(
+            operationsFleetPage.backupTexts.notApplied,
+            { timeout: Timeouts.TWO_MINUTES },
+          );
+          await expect(
+            operationsFleetPage.builders.pbmDialogButton(backupsTitle, 'Back up now'),
+          ).toBeDisabled();
+
+          const call = await operationsApi.clusterCall(clusterId, 'runBackup');
+
+          made.operationIds.push(call.operationId);
+          expect(call, `backing up ${name} with its settings not applied`).toEqual({
+            message: `the backup settings of cluster ${clusterId} are not applied to PBM yet; apply them first`,
+            operationId: '',
+            status: 400,
+          });
+        });
+      },
+    );
+  });
+});

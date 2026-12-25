@@ -82,3 +82,21 @@ export interface OperationsPbmStorageCluster extends OperationsPbmCluster {
   scope: OperationsBackupScope;
   storage: OperationsBackupStorage;
 }
+
+export type OperationsStoragePath = 'fixed' | 'open';
+
+export interface OperationsMadeBackups {
+  names: string[];
+  operationIds: string[];
+}
+
+export interface OperationsPbmBackup {
+  name: string;
+  status: string;
+}
+
+export interface OperationsBackupCluster extends OperationsPbmStorageCluster {
+  before: { backups: OperationsPbmBackup[]; operationIds: string[] };
+  enabled: boolean | null;
+  made: OperationsMadeBackups;
+}

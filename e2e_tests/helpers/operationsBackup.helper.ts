@@ -1,5 +1,6 @@
 import CliHelper from '@helpers/cli.helper';
-import { OperationsPbmCluster } from '@interfaces/operations';
+import { Timeouts } from '@helpers/timeouts';
+import { OperationsPbmBackup, OperationsPbmCluster } from '@interfaces/operations';
 
 // File names only: the search never prints what it matched, and skips systemd's copy for the running agent.
 const pbmHostFactsScript = [
@@ -17,6 +18,13 @@ const pbmHostFactsScript = [
   'echo "secretFiles=$(grep -rlsF -D skip mongodb://om_pbm /tmp /var/tmp /run /dev/shm | grep -cvxF $agentcred)"',
   'echo "unit=$(systemctl is-active pbm-agent)"',
 ].join('; ');
+// pbm gets the connection string in its environment, as in PMM's own steps, never as an argument. Its stderr is
+// dropped, as an error may quote the string. The limit is inside the container, where killing docker exec leaves pbm.
+const pbmCommandScript = (args: string) =>
+  [
+    `uri=$(sed -n "s/^mongodb-uri: '\\(.*\\)'$/\\1/p" /run/credentials/pbm-agent.service/pbm_connection.yaml)`,
+    `PBM_MONGODB_URI=$uri timeout ${Timeouts.TWO_MINUTES / Timeouts.ONE_SECOND} pbm ${args} -o json 2>/dev/null || { echo "pbm exited with $?" >&2; exit 1; }`,
+  ].join('; ');
 const pbmStorageKeyDirectory = '/etc/pbm-agent';
 const pbmStorageKeyFile = `${pbmStorageKeyDirectory}/storage.env`;
 
@@ -38,6 +46,17 @@ export interface PbmStorageKeyFile {
 
 export default class OperationsBackupHelper {
   constructor(private readonly cliHelper: CliHelper) {}
+
+  // Every backup PBM knows of in the cluster's storage, also one running or failed, oldest first.
+  pbmBackups = (container: string) =>
+    (
+      this.pbm<{ backups: { snapshot: OperationsPbmBackup[] | null } }>(
+        container,
+        'status --sections=backups',
+      ).backups.snapshot ?? []
+    )
+      .map(({ name, status }) => ({ name, status }))
+      .toSorted((a, b) => a.name.localeCompare(b.name));
 
   pbmHostFacts = (container: string) =>
     Object.fromEntries(
@@ -70,5 +89,35 @@ export default class OperationsBackupHelper {
       .getStdOutLines();
 
     return { directory, file, identity };
+  };
+
+  // A pbm that fails may have started a backup all the same: the error names what is new, which nothing deletes, as it
+  // may be someone else's.
+  takePbmBackup = (container: string, before: OperationsPbmBackup[]) => {
+    try {
+      return this.pbm<{ name: string }>(container, 'backup --type=logical').name;
+    } catch (error) {
+      const added = this.pbmBackups(container)
+        .map(({ name }) => name)
+        .filter((name) => !before.some((backup) => backup.name === name));
+
+      throw new Error(
+        `${String(error)}; backups PBM lists since, left in place: ${added.join(', ') || 'none'}`,
+        {
+          cause: error,
+        },
+      );
+    }
+  };
+
+  private pbm = <T>(container: string, args: string) => {
+    const { code, stderr, stdout } = this.cliHelper.execSilent(
+      `docker exec ${container} bash -c ${CliHelper.shellQuote(pbmCommandScript(args))}`,
+      Timeouts.FIVE_MINUTES,
+    );
+
+    if (code !== 0) throw new Error(`pbm ${args} in ${container}: ${stderr.trim()}`);
+
+    return JSON.parse(stdout) as T;
   };
 }

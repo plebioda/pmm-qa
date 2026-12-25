@@ -81,6 +81,7 @@ import OperationsInstallPage from '@pages/operations/install.page';
 import OperationsNodesPage from '@pages/operations/nodes.page';
 import OperationsSettingsPage from '@pages/operations/settings.page';
 import {
+  OperationsBackupCluster,
   OperationsBackupScope,
   OperationsCluster,
   OperationsFaultNode,
@@ -89,10 +90,15 @@ import {
   OperationsPbmCluster,
   OperationsPbmStorageCluster,
   OperationsStack,
+  OperationsStoragePath,
 } from '@interfaces/operations';
 import { operationsNodeLabels } from '@api/operations.api';
 import { pbmStorageKeyFileSafe } from '@testdata/operationsBackup';
 
+const openOperationsLeft = (fitting: { cluster: { name: string }; open: string[] }[]) =>
+  `Every replica set that fits has an operation open, end it first: ${fitting
+    .map(({ cluster, open }) => `${cluster.name} (${open.join(', ')})`)
+    .join('; ')}`;
 const emptyTargetsNeeded = (nodes: string) =>
   `Needs ${nodes} labelled ${operationsNodeLabels.installTarget}=install in PMM`;
 
@@ -186,6 +192,7 @@ const pmmTest = operationsWorkerTest.extend<{
   operationsAdminApi: OperationsApi;
   operationsApi: OperationsApi;
   operationsAutomationsPage: OperationsAutomationsPage;
+  operationsBackupCluster: OperationsBackupCluster;
   operationsBackupHelper: OperationsBackupHelper;
   operationsFaultNodes: OperationsFaultNode[];
   operationsFleetPage: OperationsFleetPage;
@@ -200,6 +207,7 @@ const pmmTest = operationsWorkerTest.extend<{
   operationsPbmClusterOs: string | undefined;
   operationsPbmContainerCluster: OperationsPbmCluster;
   operationsPbmStorageCluster: OperationsPbmStorageCluster;
+  operationsPbmStoragePath: OperationsStoragePath | undefined;
   operationsPbmStorageScope: OperationsBackupScope;
   operationsPbmTypedKeys: boolean;
   operationsSpareTarget: OperationsNode;
@@ -366,6 +374,23 @@ const pmmTest = operationsWorkerTest.extend<{
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsAutomationsPage: async ({ operationsStack, page }, use) =>
     await use(new OperationsAutomationsPage(page)),
+  // The configured cluster with backup on; the test adds to `made` each backup it takes, for its afterEach to delete.
+  operationsBackupCluster: async (
+    { baseURL, operationsBackupHelper, operationsPbmStorageCluster, playwright },
+    use,
+  ) => {
+    await using request = await operationsAdminRequest(playwright, baseURL);
+    const api = new OperationsApi(request);
+    const { clusterId, members } = operationsPbmStorageCluster;
+    const before = {
+      backups: operationsBackupHelper.pbmBackups(String(members[0].container)),
+      operationIds: (await api.operations(clusterId)).map(({ id }) => id),
+    };
+    const enabled = await api.backupEnabledOnCluster(clusterId);
+
+    await api.setBackupEnabled(clusterId, true);
+    await use({ ...operationsPbmStorageCluster, before, enabled, made: { names: [], operationIds: [] } });
+  },
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
   operationsBackupHelper: async ({ cliHelper, operationsStack }, use) =>
     await use(new OperationsBackupHelper(cliHelper)),
@@ -446,10 +471,12 @@ const pmmTest = operationsWorkerTest.extend<{
     testInfo,
   ) => {
     await using request = await operationsAdminRequest(playwright, baseURL);
-    const free = (await new OperationsApi(request).managedReplicaSets(operationsStack)).find(
+    const fitting = (await new OperationsApi(request).managedReplicaSets(operationsStack)).filter(
       ({ cluster, free }) => free && (!operationsPbmClusterOs || cluster.os === operationsPbmClusterOs),
     );
+    const free = fitting.find(({ open }) => open.length === 0);
 
+    testInfo.skip(!free && fitting.length > 0, openOperationsLeft(fitting));
     testInfo.skip(
       !free,
       emptyTargetsNeeded(
@@ -479,6 +506,7 @@ const pmmTest = operationsWorkerTest.extend<{
       dockerHelper,
       operationsBackupHelper,
       operationsPbmInstalledClusters,
+      operationsPbmStoragePath,
       operationsPbmStorageScope,
       operationsPbmTypedKeys,
       operationsStack,
@@ -492,14 +520,14 @@ const pmmTest = operationsWorkerTest.extend<{
     const source = { cluster: 'OM_SETTING_SOURCE_CLUSTER', global: 'OM_SETTING_SOURCE_GLOBAL' }[
       operationsPbmStorageScope
     ];
-    const clusters: OperationsPbmStorageCluster[] = [];
+    const fitting: { cluster: OperationsPbmStorageCluster; open: string[] }[] = [];
 
     testInfo.skip(
       operationsPbmTypedKeys && !(await api.backupStorage()).typedKeysOpen,
       'Needs storage keys typed into PMM allowed, the backup.storage.credentials setting',
     );
 
-    for (const { cluster } of await api.managedReplicaSets(operationsStack)) {
+    for (const { cluster, open } of await api.managedReplicaSets(operationsStack)) {
       const { source: found, storage } = await api.backupStorage(cluster.clusterId);
       const keyFilesSafe =
         cluster.members.length > 0 &&
@@ -515,16 +543,21 @@ const pmmTest = operationsWorkerTest.extend<{
         keyFilesSafe &&
         found === source &&
         storage?.credential_source === 'host' &&
-        ['s3', 's3_compatible'].includes(storage.type)
+        ['s3', 's3_compatible'].includes(storage.type) &&
+        (!operationsPbmStoragePath ||
+          (await api.storagePathFixed(cluster.clusterId)) === (operationsPbmStoragePath === 'fixed'))
       ) {
-        clusters.push({ ...cluster, scope: operationsPbmStorageScope, storage });
+        fitting.push({ cluster: { ...cluster, scope: operationsPbmStorageScope, storage }, open });
       }
     }
 
+    const clusters = fitting.filter(({ open }) => open.length === 0).map(({ cluster }) => cluster);
+
+    testInfo.skip(clusters.length === 0 && fitting.length > 0, openOperationsLeft(fitting));
     testInfo.skip(
       clusters.length === 0,
       emptyTargetsNeeded(
-        `a replica set Operations manages, with S3 storage ${operationsPbmStorageScope === 'cluster' ? 'set on the cluster' : 'inherited from the global settings'} taking its keys from the hosts and every member a container on this Docker host holding ${pbmStorageKeyFileSafe.file} /etc/pbm-agent/storage.env, on nodes`,
+        `a replica set Operations manages${{ fixed: ', backed up before', open: ', never backed up' }[String(operationsPbmStoragePath)] ?? ''}, with no operation open, with S3 storage ${operationsPbmStorageScope === 'cluster' ? 'set on the cluster' : 'inherited from the global settings'} taking its keys from the hosts and every member a container on this Docker host holding ${pbmStorageKeyFileSafe.file} /etc/pbm-agent/storage.env, on nodes`,
       ),
     );
 
@@ -532,9 +565,19 @@ const pmmTest = operationsWorkerTest.extend<{
       operationsPbmInstalledClusters.add(clusters[0].clusterId);
     }
 
-    await api.readyForConfigure(clusters[0]);
+    await api.ensurePbm(clusters[0].clusterId);
+
+    const { configure } = await api.pbmSummary(clusters[0].clusterId);
+
+    testInfo.skip(
+      configure?.reason === 'storage_path_shared',
+      `Needs a backup storage path for ${clusters[0].name} that overlaps no path another cluster has or had`,
+    );
+
+    await api.applyBackupStorage(clusters[0]);
     await use(clusters[0]);
   },
+  operationsPbmStoragePath: [undefined, { option: true }],
   operationsPbmStorageScope: ['cluster', { option: true }],
   operationsPbmTypedKeys: [false, { option: true }],
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- so a test using it skips when Operations is off
