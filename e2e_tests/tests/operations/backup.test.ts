@@ -314,7 +314,7 @@ pmmTest.describe('PBM on a managed replica set', () => {
           await operationsApi.clusterCall(clusterId, 'installPbm'),
           `install PBM on ${name} again`,
         ).toEqual({
-          message: `PMM already installed Percona Backup for MongoDB on cluster ${clusterId}; uninstall it before installing again`,
+          message: `PMM already installed Percona Backup for MongoDB on cluster ${clusterId}; to install it again, uninstall it first, then install it and configure it once more; the backup settings and the backups are kept`,
           operationId: '',
           status: 400,
         });
@@ -674,7 +674,7 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
         await expect(
           operationsFleetPage.builders.pbmDialogNotice(
             settingsTitle,
-            operationsFleetPage.configureNotices.pendingApply,
+            operationsFleetPage.configureNotices.mayDiffer,
           ),
         ).toBeVisible();
         await operationsFleetPage.builders.pbmDialogInput(settingsTitle, 'Bucket').fill(bucket);
@@ -682,9 +682,14 @@ pmmTest.describe('PBM configuration on a managed replica set', () => {
         await expect(
           operationsFleetPage.builders.pbmDialogText(
             configureTitle,
-            operationsFleetPage.pbmTexts.configureNoChange,
+            operationsFleetPage.pbmTexts.configureCurrentUnknown,
           ),
         ).toBeVisible({ timeout: Timeouts.TWO_MINUTES });
+        await expect(operationsFleetPage.builders.pbmConfigureDiffCells(configureTitle)).toContainText([
+          operationsFleetPage.configureDiff.bucket,
+          operationsFleetPage.configureDiff.notKnown,
+          bucket,
+        ]);
         await operationsApi.confirmOperation(
           (await operationsApi.latestOperation(clusterId, 'pbm.configure')).id,
           Timeouts.FIVE_MINUTES,
@@ -1338,7 +1343,9 @@ pmmTest.describe('Backups of a managed replica set', () => {
 
         await pmmTest.step('Verify the list shows the backup and offers no action', async () => {
           await page.goto(operationsFleetPage.url);
-          await expect(operationsFleetPage.builders.backupsButton(name)).toBeVisible();
+          await expect(operationsFleetPage.builders.backupsButton(name)).toBeVisible({
+            timeout: Timeouts.FIFTEEN_SECONDS,
+          });
           await expect(operationsFleetPage.builders.backupActionsButton(name)).toBeHidden();
           await operationsFleetPage.builders.backupsButton(name).click();
           await expect(

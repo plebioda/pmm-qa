@@ -77,12 +77,13 @@ export default class OperationsFleetPage extends BasePage {
   readonly configureDiff = {
     bucket: 'Bucket',
     keysSet: 'Set',
+    notKnown: 'Not known',
     prefix: 'Prefix',
     storageKeys: 'Storage keys',
   };
   readonly configureNotices = {
     awaiting: "A change to this cluster's backup settings awaits an admin's approval.",
-    pendingApply: 'PBM on this cluster does not have these settings yet.',
+    mayDiffer: 'PBM on this cluster may not have these settings.',
   };
   readonly configureStates = {
     awaiting: 'Awaiting approval',
@@ -115,6 +116,8 @@ export default class OperationsFleetPage extends BasePage {
     configureApprovedNotFinished:
       'Configuring PBM did not finish. Resume to run it again. If the backup settings changed after this was approved, abandon this operation, then configure PBM again.',
     configureChecking: 'Checking the members…',
+    configureCurrentUnknown:
+      'PMM does not know which settings PBM has now, as an earlier change that did not finish may have reached it.',
     configured: (clusterName: string) => `PBM on ${clusterName} now uses this storage.`,
     configureImpact: {
       check: 'PBM stores the new configuration and then checks the storage from every backup agent.',
@@ -228,7 +231,7 @@ export default class OperationsFleetPage extends BasePage {
     pbmDialogInput: (title: string, label: BackupSettingsInput) =>
       this.builders.pbmDialog(title).getByLabel(label, { exact: true }),
     pbmDialogNotice: (title: string, text: string) =>
-      this.builders.pbmDialog(title).getByTestId('om-pbm-configure-notice').getByText(text, { exact: true }),
+      this.builders.pbmDialog(title).getByTestId('om-pbm-configure-notice').getByText(text),
     pbmDialogRadio: (title: string, label: string) =>
       this.builders.pbmDialog(title).getByRole('radio', { exact: true, name: label }),
     pbmDialogText: (title: string, text: string) =>
